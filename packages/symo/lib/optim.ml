@@ -11,9 +11,10 @@
      S_g = EMA_β₂( mean over the output elements of R2(∇f_i, ∇f_i) )
 
    {!ggn} builds the samples from the model's outputs: one per-output
-   gradient per element of the output, whose mean orbit-averaged outer
-   product is the GGN. [λ] is absolute and one scalar for every isotypic kind
-   and leaf: the [`Inverse] form adds it to each block's spectrum
+   gradient per element of the output, or one per supplied random cotangent,
+   whose mean orbit-averaged outer product estimates the GGN. [λ] is absolute
+   and one scalar for every isotypic kind and leaf: the [`Inverse] form adds
+   it to each block's spectrum
    (gradient-squared units), the [`Root] form to its square root (gradient
    units, where Adam's [epsilon] sits). Both give a positive definite [P]
    whose gain is capped at [1/λ], so the step is bounded and always a descent
@@ -107,9 +108,18 @@ module type S = sig
       element, with the output's leading axis. Their mean second-order orbit
       average is the GGN (up to the output element count, which the absolute
       damping absorbs). The Jacobian is one forward pass and one backward pass
-      per output element, and it traces. *)
+      per output element, and it traces.
+
+      With [cotangents], the samples are the pullbacks of the cotangents
+      instead: one sample per leading-axis entry, whose remaining axes must be
+      the output's shape and whose placement must be the output's. A cotangent
+      whose entries are independent with zero mean and identity covariance — a
+      Rademacher probe — makes the sample outer products unbiased for the GGN,
+      [E[g gᵀ] = Jᵀ J], at one backward pass per probe instead of one per
+      output element. *)
   val ggn
-    :  outputs:(('d Nx.float32_t, 'd) tree -> 'd Nx.float32_t)
+    :  ?cotangents:'d Nx.float32_t
+    -> outputs:(('d Nx.float32_t, 'd) tree -> 'd Nx.float32_t)
     -> ('d Nx.float32_t, 'd) tree
     -> ('d Nx.float32_t, 'd) tree
 
@@ -215,19 +225,35 @@ module Make (M : Nx.Ptree.S) (O : Orbit.S with type ('a, 'd) t = ('a, 'd) M.t) :
     Option.value_exn !r
 
   (* The GGN's samples: [Rune.vjp] records one forward pass and returns the
-     pullback, which the map applies to each output element's unit cotangent.
-     The result carries one sample per output element along a new leading
-     axis. *)
-  let ggn ~outputs params =
+     pullback, which the map applies to each output element's unit cotangent or
+     to each supplied cotangent. The result carries one sample per cotangent
+     along a new leading axis. *)
+  let ggn ?cotangents ~outputs params =
     let ptree : (('d Nx.float32_t, 'd) M.t, 'd) Nx.Ptree.t =
       Nx.Ptree.instantiate (module M)
     in
     let y, pullback = Rune.vjp ptree Nx.Ptree.tensor outputs params in
-    let m = Array.fold (shape y) ~init:1 ~f:Int.( * ) in
     let basis =
-      reshape
-        (Array.append [| m |] (shape y))
-        (eye_at (beside (representative params)) float32 m)
+      match cotangents with
+      | Some cotangents ->
+        let output = shape y in
+        let cotangents_shape = shape cotangents in
+        let rank = Array.length output in
+        if Array.length cotangents_shape <> rank + 1
+        then
+          invalid_arg
+            "Symo.Optim.ggn: cotangents have a leading probe axis and then the output's \
+             shape";
+        if
+          not (Array.equal Int.equal (Array.sub cotangents_shape ~pos:1 ~len:rank) output)
+        then
+          invalid_arg "Symo.Optim.ggn: the cotangents' trailing shape is not the output's";
+        cotangents
+      | None ->
+        let m = Array.fold (shape y) ~init:1 ~f:Int.( * ) in
+        reshape
+          (Array.append [| m |] (shape y))
+          (eye_at (beside (representative params)) float32 m)
     in
     Rune.vmap Nx.Ptree.(tensor @-> returns ptree) (fun c -> pullback c) basis
 

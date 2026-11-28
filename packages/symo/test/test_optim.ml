@@ -331,6 +331,32 @@ let test_metric () =
     let unit = reshape [| -1 |] (eye float32 6 |> fun e -> slice [ Nx.I k ] e) in
     check ~msg:"a GGN sample is one output's gradient" ~tol:1e-6 unit row)
 
+(* [ggn ~cotangents] replaces the unit basis with explicit probes. For the
+   identity output the pullback of a cotangent is that cotangent, so the
+   samples are the probes themselves; a wrong shape is refused. *)
+let test_ggn_cotangents () =
+  let theta = create float32 [| 2; 3 |] [| 0.4; 0.3; 0.5; -0.2; 0.1; -0.3 |] in
+  let cotangents =
+    create
+      float32
+      [| 2; 2; 3 |]
+      [| 1.; -2.; 3.; -4.; 5.; -6.; 7.; -8.; 9.; -10.; 11.; -12. |]
+  in
+  let samples = Q.ggn ~cotangents ~outputs:(fun p -> p.Quad.w) { Quad.w = theta } in
+  check ~msg:"the samples are the probes" ~tol:1e-6 cotangents samples.Quad.w;
+  raises_match (Exn.invalid_arg ~sub:"cotangents") (fun () ->
+    ignore
+      (Q.ggn
+         ~cotangents:(zeros float32 [| 2; 3 |])
+         ~outputs:(fun p -> p.Quad.w)
+         { Quad.w = theta }));
+  raises_match (Exn.invalid_arg ~sub:"cotangents") (fun () ->
+    ignore
+      (Q.ggn
+         ~cotangents:(zeros float32 [| 3; 2; 2 |])
+         ~outputs:(fun p -> p.Quad.w)
+         { Quad.w = theta }))
+
 (* ------------------------------------------------------------------------
    End-to-end fixture
    ------------------------------------------------------------------------ *)
@@ -431,6 +457,7 @@ let tests =
   ; test "exchange identity S_g = H S_w H" test_exchange_identity
   ; test "damped step on an invariant quadratic" test_damped_step
   ; test "the metric averages samples and the GGN gives per-output gradients" test_metric
+  ; test "explicit cotangents replace the unit basis" test_ggn_cotangents
   ; test "transport preserves the blocks" test_transport_blocks
   ; test "end-to-end MLP training" test_end_to_end
   ; test "a step on another set equals the host's" test_other_set

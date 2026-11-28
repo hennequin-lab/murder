@@ -361,6 +361,14 @@ changes do not need an entry.
   with many parameter tensors and more than a few samples could not be compiled
   at all (tolk died on the graph); the program is now the size of one estimate,
   and the sample count is a run-time cost alone.
+- `S.ggn` takes `?cotangents`: the samples are the pullbacks of the supplied
+  cotangents instead of the unit basis over the output elements, one sample per
+  leading-axis entry. A random probe with zero mean and identity covariance
+  makes the samples' mean orbit-averaged outer product an unbiased estimate of
+  the GGN at one backward pass per probe, whatever the output's width; the
+  cotangents' remaining axes must be the output's shape and their placement the
+  output's. A high-dimensional output can therefore be sketched at one backward
+  pass per probe.
 - The optimizer is the damped GGN: `S.ggn ~outputs` builds one gradient per
   output element, `S_g` is their orbit average (EMA'd with `beta_2` and
   debiased), and the step is `theta <- theta - eta (S_g + λI)^{-1} ḡ` by default

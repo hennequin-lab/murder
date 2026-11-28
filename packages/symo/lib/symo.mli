@@ -70,7 +70,11 @@
     [S_g] is the second-order orbit average of the Gauss–Newton matrix,
     EMA'd with [beta_2] and debiased. {!Optim.S.ggn} builds its samples from
     the model's outputs: one per-output gradient per element of the output,
-    whose mean orbit-averaged outer product is the GGN. The preconditioner is
+    whose mean orbit-averaged outer product is the GGN. Given [~cotangents],
+    each sample is instead the pullback of a supplied cotangent; a random
+    probe with zero mean and identity covariance makes the same mean an
+    unbiased estimate of the GGN at one backward pass per probe, whatever the
+    output's width. The preconditioner is
 
     {[
       P = (S_g + λ I)^{-1}            (Inverse, the default: λ in gradient² units)
