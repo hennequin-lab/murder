@@ -8,8 +8,8 @@ why: `Step.replay` as a scan has no shape-preserving leaf map to unstack its
 result, and `Env.window` does not need one at `frame_skip = 2`.
 
 Every public value has an implementation — no `Todo.stub` remains in the
-package — `./dev check` is clean, and `@packages/kinetix/runtest` is 73 tests
-over 15 suites. The two acceptance tables that were missing (M2's contact
+package — `./dev check` is clean, and `@packages/kinetix/runtest` is 78 tests
+over 16 suites. The two acceptance tables that were missing (M2's contact
 geometry and M5's stills) are now tests, and the raylib window and the munin
 entry point have their entry points.
 

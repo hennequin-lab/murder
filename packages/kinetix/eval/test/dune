@@ -1,0 +1,6 @@
+(tests
+ (names test_metrics)
+ (modules test_metrics)
+ (deps
+  (source_tree ../../data))
+ (libraries kinetix kinetix_eval base windtrap nx))

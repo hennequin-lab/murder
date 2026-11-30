@@ -359,9 +359,19 @@ because a level records its own and a viewer that stepped with
 The documented `with_motor ~key ~channel` never had labels; its doc now matches
 its signature.
 
-**Still missing, and named so it does not get lost:** `test_metrics.ml`. §M7's
-four claims (a scripted controller solves a known level, a fixed seed reproduces
-a random policy's numbers, the means are over levels and not attempts,
-`best_of_k` recovers `solve_rate` at `k = 1`) are all checkable and none is
-checked. The command line is also reachable only by path until §8's question 4
-adds the package stanza and a `public_name`.
+**The metrics table** (`eval/test/test_metrics.ml`, 5 tests) is §M7's
+acceptance. The reduction is tested on made-up episodes rather than on a level,
+because the arithmetic is what is being checked and a level's return is the
+physics' business: a hand-built table with two levels of unequal attempt counts
+pins the mean over *levels* as against the attempt-weighted mean a reader
+assumes, `best_of_k`'s plug-in estimate, and that the four keys a tracked run
+logs are `eval/`'s and no others. Then the loop: `s/h2_one_wheel_car` driven by
+a constant `[1;0;0;0;0;0]` (motor channel 0 forward) reaches its goal in a few
+dozen steps, so `Evaluate.run` reports `solve_rate = 1`, and its return and
+length are the episode's; and a random policy on two levels of `l` under a fixed
+key is the same four numbers to the last bit, twice. Both reduction tests were
+checked by making the reduction wrong — a mean over attempts fails the first, a
+`best_of_k` that ignores `k` fails the second.
+
+The command line is still reachable only by path until §8's question 4 adds the
+package stanza and a `public_name`.
