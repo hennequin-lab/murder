@@ -56,3 +56,16 @@
  (names test_png)
  (modules test_png)
  (libraries kinetix_render kinetix base windtrap nx))
+
+(tests
+ (names test_collision)
+ (modules test_collision)
+ (libraries kinetix base windtrap nx))
+
+(tests
+ (names test_golden)
+ (modules test_golden)
+ (deps
+  (source_tree fixtures)
+  (source_tree ../data))
+ (libraries kinetix kinetix_render base windtrap nx))

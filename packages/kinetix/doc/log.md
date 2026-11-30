@@ -106,10 +106,24 @@ program.
 
 ## M7 — evaluation
 
-`Metrics` (implemented in M0) and `Evaluate`'s loop and reduction are in place
-and compile; the `eval/bin` command-line entry point and the munin entry point
-are **not** written, and no tracked run has been produced, so there is no
-`eval/*` number to quote yet.
+`Metrics`, `Evaluate`'s loop and the `eval/bin` command line are in place, and
+the command line has the munin entry point: `--munin` starts a session of
+experiment `kinetix-eval`, logs the four `eval/*` keys `Metrics.to_assoc` owns
+at step 0, and finishes it, so `dune exec -- munin runs` lists the evaluation
+with its suite, attempts and policy as params. A run of `s` × 2 attempts
+writes exactly:
+
+```
+eval/return, eval/length, eval/solve_rate, eval/solve_rate_best_of_k
+```
+
+**What is not written is the acceptance test.** The four claims of §M7 — a
+scripted controller solves a known level, a fixed seed reproduces a random
+policy's numbers exactly, the means are over levels and not attempts, and
+`best_of_k` recovers `solve_rate` at `k = 1` — are checkable and none of them is
+checked yet: there is no `test_metrics.ml`. The command line is also only
+reachable by path (`kinetix_eval.exe`), because a hyphenated `public_name`
+needs the package stanza that §8, question 4 defers.
 
 ## M8 — the compiled step, and the scan that is left
 
@@ -292,3 +306,62 @@ signature change rather than a hidden cast:
   `.mli`: gravity is global and the other two encodings carry it once).
 - `Evaluate`'s policy is a function from an observation and a key to an action,
   as its own prose says, not an observation value.
+
+## The gaps after M8
+
+Three things the milestones asked for were not there when M8 finished: M2's
+acceptance table, M5's stills, and an entry point for either the viewer or the
+tracked run. All three are tests or `main`s now, and each one was checked by
+breaking the code it covers and watching it fail.
+
+**The contact table** (`test/test_collision.ml`, 9 tests) is the closed form M2
+asks for: a circle on a circle, the same contact with the slots reversed, a
+circle in a corner, two rectangles overlapping by `d`, a rotated rectangle on an
+axis-aligned one, and a triangle on a rectangle, each with normal, penetration
+and point to `1e-6`; then the invariants over arbitrary poses (unit normals,
+zeros in an inactive slot, the circle's point on its rim, the reference's
+sign rule for a circle-polygon normal), the collision matrix's mask, and
+`should_collide`'s mode table.
+
+Writing it found two conventions that the obvious guess gets wrong, and both are
+the reference's rather than the port's:
+
+- **A polygon pair's contact point is on the *incident* face, not the reference
+  face.** Reference space clips the along-face coordinate and leaves the depth
+  coordinate alone, so the point sits inside the other shape by the penetration.
+  The test failed on the reference-plane expectation, the note's §3.3.3 was read
+  again, and the test now says which it is.
+- **A circle-polygon normal flips when the circle is wholly inside the
+  polygon.** It runs from the circle into the polygon when the circle is
+  outside and from the boundary toward the centre when it is inside, which the
+  invariant now states with the inside case detected the way the reference
+  defines it (`penetration` is the radius).
+
+**The stills** (`test/test_golden.ml`, one table over three rows) are one shipped
+level per set — `s/h0_weak_thrust`, `m/h0_unicycle`, `l/h4_cartpole` — rendered
+and encoded to PNG, compared byte for byte with a committed fixture under
+`test/fixtures/golden/`. They are made by `kinetix_level --still PATH`, a new
+flag that is the same `Pixel.render` then `Png` path a figure takes, so
+regenerating one is one command and the failure message names it. A PNG here is
+a fixed 47 068 bytes (stored deflate), so a mismatch is a pixel and the failure
+says which byte.
+
+**The entry points.** `tools/kinetix_view` opens a `Window` on a level and runs
+it — the raylib path had no `main`, so nothing had ever called it; on a machine
+with no display it fails with the message the interface promises. `kinetix_eval
+--munin` starts a munin session of experiment `kinetix-eval`, logs the four
+`eval/*` keys at step 0 and finishes it, and the run's params record the suite,
+the attempts and the policy; `dune exec -- munin runs` lists it.
+
+One interface grew because the viewer needed it: `Window.open_` takes `?params`,
+because a level records its own and a viewer that stepped with
+`Params.default` would show a different world from the one the file describes.
+The documented `with_motor ~key ~channel` never had labels; its doc now matches
+its signature.
+
+**Still missing, and named so it does not get lost:** `test_metrics.ml`. §M7's
+four claims (a scripted controller solves a known level, a fixed seed reproduces
+a random policy's numbers, the means are over levels and not attempts,
+`best_of_k` recovers `solve_rate` at `k = 1`) are all checkable and none is
+checked. The command line is also reachable only by path until §8's question 4
+adds the package stanza and a `public_name`.

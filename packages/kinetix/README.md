@@ -10,7 +10,8 @@ it embeds, [Jax2D](https://github.com/MichaelTMatthews/Jax2D), to OCaml on
 **Status: M1–M8 implemented.** A level file reads and writes back byte for byte,
 the engine steps, the pixel renderer draws, the environment runs episodes, and
 both samplers produce playable levels. `./dev check` is green and the package's
-suite is 63 tests. At the largest capacity a compiled step costs 0.74–0.91 ms
+suite is 73 tests over 15 suites, from the closed-form contact table to a still
+of each level set compared byte for byte with a committed PNG. At the largest capacity a compiled step costs 0.74–0.91 ms
 and a compiled frame 0.84–0.89 ms — a frame is 0.93–1.20 of a step, inside the
 budget — and each compiles in well under a second, the solver's sweeps, the
 joint and contact slots and every stage of the renderer being `Rune.scan`s

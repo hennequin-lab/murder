@@ -12,12 +12,13 @@
 open Kinetix
 
 let usage =
-  "usage: kinetix_level LEVEL.json [--step N] [--frames DIR] [--contacts] [--play N] \
-   [--policy random]\n\
-  \  (no flag)   print the capacity, the active counts and the roles\n\
-  \  --step N    step the level N times, writing one PNG per step to --frames\n\
-  \  --contacts  print the active manifolds of the state\n\
-  \  --play N    step the level N times under a random policy and print the return\n"
+  "usage: kinetix_level LEVEL.json [--still PATH] [--step N] [--frames DIR] [--contacts] \
+   [--play N] [--policy random]\n\
+  \  (no flag)    print the capacity, the active counts and the roles\n\
+  \  --still P    write the current state as one PNG, P\n\
+  \  --step N     step the level N times, writing one PNG per step to --frames\n\
+  \  --contacts   print the active manifolds of the state\n\
+  \  --play N     step the level N times under a random policy and print the return\n"
 
 let die fmt =
   Printf.ksprintf
@@ -31,6 +32,7 @@ let read_level path = Level_io.read Nx.float32 path
 let () =
   let args = Array.to_list Sys.argv |> List.tl in
   let path = ref None
+  and still = ref None
   and steps = ref None
   and frames = ref "out"
   and contacts = ref false
@@ -39,6 +41,9 @@ let () =
   and inspect = ref false in
   let rec parse = function
     | [] -> ()
+    | "--still" :: p :: rest ->
+      still := Some p;
+      parse rest
     | "--step" :: n :: rest ->
       steps := Some (int_of_string n);
       parse rest
@@ -137,6 +142,14 @@ let () =
     then (
       let state = Collision.manifolds pairing level.Level.state in
       Printf.printf "  active manifolds: %d\n" (Contact.num_active state.State.contact));
+    (* The still is the whole pipeline in one call: [Pixel.render], then
+       [Png]'s transpose and encode. It is what the golden fixtures under
+       [test/fixtures/golden] are made with. *)
+    (match !still with
+     | None -> ()
+     | Some p ->
+       Kinetix_render.Png.save_raster p (Pixel.render spec level.Level.state);
+       Printf.printf "  wrote %s\n" p);
     (match !steps with
      | None -> ()
      | Some n ->

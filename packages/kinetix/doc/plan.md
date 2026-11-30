@@ -8,8 +8,10 @@ why: `Step.replay` as a scan has no shape-preserving leaf map to unstack its
 result, and `Env.window` does not need one at `frame_skip = 2`.
 
 Every public value has an implementation — no `Todo.stub` remains in the
-package — `./dev check` is clean, and `@packages/kinetix/runtest` is 63 tests
-over 13 suites.
+package — `./dev check` is clean, and `@packages/kinetix/runtest` is 73 tests
+over 15 suites. The two acceptance tables that were missing (M2's contact
+geometry and M5's stills) are now tests, and the raylib window and the munin
+entry point have their entry points.
 
 **One target is not met and it is the first thing to read.** §3a asks for
 ≥ 10⁴ step-worlds/s with images, batched; the measured ceiling is 1.2 × 10³ at
@@ -389,7 +391,10 @@ number rather than a picture being right.
    `Pixel.render`'s output, `Overlay` marks drawn with raylib's own lines and
    circles, the key table, and the history ring for the step-back.
 5. A `kinetix-render` tool: a level and a number of steps to PNG files, so a
-   figure is one command.
+   figure is one command. **Done, in `tools/`**: `kinetix_level --still PATH`
+   for one frame and `--step N --frames DIR` for a sequence. The still is what
+   the golden fixtures are made with, and `tools/kinetix_view` is the viewer
+   (`Window.open_` then `Window.run`) so that the raylib path has a `main`.
 
 **Acceptance.**
 
@@ -455,8 +460,10 @@ exactly; `mean_return` and `solve_rate` are the means over levels, not over
 attempts; `solve_rate_best_of_k` recovers `solve_rate` at `k = 1`. A tracked run
 writes `eval/*` keys and no others.
 
-**Demo.** `dune exec -- kinetix-eval --suite s --policy random --attempts 20
---munin` then `dune exec -- munin runs`.
+**Demo.** `dune exec packages/kinetix/eval/bin/kinetix_eval.exe -- --suite s
+--policy random --attempts 20 --munin`, then `dune exec -- munin runs`. (The
+path, not `kinetix-eval`: a hyphenated name is a `public_name`, which needs the
+`(package kinetix)` stanza of §8, question 4.)
 
 ### M8 — the scan, the batch, and (optionally) gradients (L)
 
