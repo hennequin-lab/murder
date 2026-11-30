@@ -290,11 +290,16 @@ let close w =
     RX.unload_texture w.texture;
     RC.close_window ())
 
-let open_ ?width ?height ?title ?controls ?overlay ?history ?fps spec state =
+let open_ ?width ?height ?title ?controls ?overlay ?history ?fps ?params spec state =
   (* A viewer is one world and its window is [float32], like every level file;
-     a caller may hold the state in another dtype, so this is where the two
-     meet. *)
+     a caller may hold the state and the parameters in another dtype, so this
+     is where the two meet. *)
   let state = Kinetix.State.cast Nx.float32 state in
+  let params =
+    match params with
+    | None -> Kinetix.Params.default Nx.float32
+    | Some p -> Kinetix.Params.cast Nx.float32 p
+  in
   let image_width, image_height = Kinetix.Pixel.image_size spec in
   (* The window defaults to the authored screen, so a pixel of the observation
      is one of the display and a downscaled level is shown at the size it was
@@ -331,8 +336,8 @@ let open_ ?width ?height ?title ?controls ?overlay ?history ?fps spec state =
       Kinetix.Step.compile
         (Kinetix.Step.config spec)
         (Kinetix.Pairing.create spec)
-        (Kinetix.Params.default Nx.float32).Kinetix.Params.physics
-  ; physics = (Kinetix.Params.default Nx.float32).Kinetix.Params.physics
+        params.Kinetix.Params.physics
+  ; physics = params.Kinetix.Params.physics
   ; texture
   ; pixels =
       RC.CArray.make

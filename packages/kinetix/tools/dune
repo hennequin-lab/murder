@@ -2,3 +2,11 @@
  (name kinetix_level)
  (modules kinetix_level)
  (libraries kinetix kinetix_render base nx))
+
+; The viewer is its own executable: `kinetix_level` is headless and works on a
+; machine with no display, and this one opens a window.
+
+(executable
+ (name kinetix_view)
+ (modules kinetix_view)
+ (libraries kinetix kinetix_render base nx))

@@ -76,19 +76,23 @@ module Controls : sig
       honest limitation of a two-key axis. *)
   val default : t
 
-  (** [with_motor ~key ~channel t] is [t] with digit [key] mapped to motor
-      channel [channel], which is how a level with several motors is played. *)
+  (** [with_motor digit channel t] is [t] with [digit] mapped to motor channel
+      [channel], which is how a level with several motors is played. *)
   val with_motor : int -> int -> t -> t
 end
 
 (** The type for a window: a display, a world and a ring of states. *)
 type t
 
-(** [open_ ?width ?height ?title ?controls ?overlay ?history ?fps spec state] is
-    a window on [state]. It defaults to the spec's image size scaled by
-    [downscale] (so a downscaled observation is displayed at its authored size),
-    the default controls, overlays on, a [history] of 256 states for the
+(** [open_ ?width ?height ?title ?controls ?overlay ?history ?fps ?params spec state] is a window on [state]. It defaults to the spec's image size scaled
+    by [downscale] (so a downscaled observation is displayed at its authored
+    size), the default controls, overlays on, a [history] of 256 states for the
     step-back, and an [fps] of the physics rate divided by the frame skip.
+
+    [params] is the world's parameter set, and it matters: a level records its
+    own, and a viewer that stepped with {!Kinetix.Params.default} would show a
+    different world from the one the file describes. It defaults to the
+    defaults only so that a caller with a bare state can open a window.
 
     It opens a display, so it raises [Failure] when there is none: a headless
     run wants a PNG, not a window. *)
@@ -100,6 +104,7 @@ val open_
   -> ?overlay:bool
   -> ?history:int
   -> ?fps:int
+  -> ?params:('p, Nx.host) Kinetix.Params.p
   -> Kinetix.Spec.t
   -> ('s, Nx.host) Kinetix.State.s
   -> t

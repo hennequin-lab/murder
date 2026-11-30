@@ -1,4 +1,4 @@
 (executable
  (name kinetix_eval)
  (modules kinetix_eval)
- (libraries kinetix kinetix_eval base nx))
+ (libraries kinetix kinetix_eval base nx munin))
