@@ -148,6 +148,8 @@ first. Plan §M8 is the work order: `Solver.iterate`, `Solver.joints`,
 `lib/todo.ml`, the placeholder helper the skeleton raised from, is gone: nothing
 calls it.
 
+The pass that answered those items is the next section.
+
 ## M8 — the scans
 
 Four loops came out of the graph and became `Rune.scan`s, in the order plan §M8
