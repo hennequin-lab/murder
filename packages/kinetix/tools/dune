@@ -1,0 +1,4 @@
+(executable
+ (name kinetix_level)
+ (modules kinetix_level)
+ (libraries kinetix kinetix_render base nx))

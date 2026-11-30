@@ -1,0 +1,58 @@
+(tests
+ (names test_spec test_pairing test_pixel)
+ (modules test_spec test_pairing test_pixel)
+ (libraries kinetix base windtrap nx))
+
+(tests
+ (names test_compiled)
+ (modules test_compiled)
+ (libraries kinetix base windtrap nx rune))
+
+(tests
+ (names test_sample)
+ (modules test_sample)
+ (libraries kinetix base windtrap nx))
+
+(tests
+ (names test_env)
+ (modules test_env)
+ (libraries kinetix base windtrap nx))
+
+(tests
+ (names test_observation)
+ (modules test_observation)
+ (libraries kinetix base windtrap nx))
+
+(tests
+ (names test_render)
+ (modules test_render)
+ (libraries kinetix base windtrap nx))
+
+(tests
+ (names test_level_io)
+ (modules test_level_io)
+ (deps
+  (source_tree ../data))
+ (libraries kinetix base windtrap nx))
+
+(tests
+ (names test_step)
+ (modules test_step)
+ (libraries kinetix base windtrap nx))
+
+(tests
+ (names test_body)
+ (modules test_body)
+ (libraries kinetix base windtrap nx))
+
+(tests
+ (names test_json)
+ (modules test_json)
+ (deps
+  (source_tree ../data))
+ (libraries kinetix base windtrap nx))
+
+(tests
+ (names test_png)
+ (modules test_png)
+ (libraries kinetix_render kinetix base windtrap nx))

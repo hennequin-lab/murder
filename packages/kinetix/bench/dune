@@ -1,0 +1,4 @@
+(executables
+ (names pixel jit batch)
+ (modules pixel jit batch)
+ (libraries kinetix base nx rune unix))

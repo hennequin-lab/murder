@@ -1,0 +1,11 @@
+(library
+ (name kinetix_render)
+ (libraries
+  base
+  nx
+  kinetix
+  raylib.core
+  raylib.models
+  raylib.shapes
+  raylib.text
+  raylib.textures))

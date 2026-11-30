@@ -13,3 +13,12 @@
  (paths packages/geom/**)
  (ignore suspicious-transposable-arguments)
  (reason "geometry constructors take coordinates x y z in order"))
+
+; A benchmark measures elapsed time, and the bound unix library has no monotonic
+; clock: `Sys.time` is processor time, which sums the threads a kernel runs on,
+; and a render/step ratio measured that way is meaningless. The one package that
+; times anything is kinetix's bench.
+(per-path
+ (paths packages/kinetix/bench/**)
+ (ignore suspicious-wall-clock-elapsed)
+ (reason "a benchmark measures wall-clock time; no monotonic clock is available"))
