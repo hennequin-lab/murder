@@ -396,6 +396,16 @@ changes do not need an entry.
 
 ### sofo
 
+- The compiled sketch whitens the drawn basis. `Optim.sketch_jit` returns
+  `q = (ΘᵀΘ)^{-1/2}` in its `step_info`, computed inside the program by
+  Newton–Schulz — matmuls of order `k`, no factorization — and
+  `Optim.update_jit` passes it to `Optim.coordinates` as `~q`, so the eager
+  solve factors nothing but the sketched GGN. `Optim.coordinates` takes `?q`
+  as well as `?gram` (a `q` wins); the eager `update_sketch` and `step` keep
+  the eigendecomposition, which is exact and needs no step count. The iteration
+  is held to a residual and refuses a basis it cannot whiten: a dependent
+  custom set, or a Gram too ill-conditioned for sixteen steps (a Gaussian draw
+  with `k` near `P`). `step_info` gains `q`; nothing else changes shape.
 - The subspace solve is eager, and runs where the sketch ran when that set
   computes eagerly: `Optim.update_jit` reads `Nx.Devices.has_kernels` and calls
   `Optim.coordinates` at the step's placement, so a GPU set minted with

@@ -345,7 +345,7 @@ module Optim : sig
       directions as a value, because a compiled step cannot return a closure. *)
   val apply : ('p, 'd) Nx.Ptree.t -> k:int -> 'p -> 'd Nx.float64_t -> 'p
 
-  (** [gram structure ~k thetas] is ΘΘᵀ — [VᵀV] for [V] the [P×k] matrix of a
+  (** [gram structure ~k thetas] is ΘᵀΘ — [VᵀV] for [V] the [P×k] matrix of a
       tangent batch's components — accumulated leaf by leaf rather than over a
       materialized matrix. [structure] is the parameter structure. It is the
       matrix {!coordinates} takes the inverse square root of when it whitens,
@@ -412,13 +412,19 @@ module Optim : sig
       factorization.
 
       [gram] is the directions' Gram matrix ({!field-gram}), and it whitens the
-      problem first: [ggn ← Q ggn Qᵀ] and [c ← Q c] with [Q = (ΘΘᵀ)^{-1/2}],
+      problem first: [ggn ← Q ggn Qᵀ] and [c ← Q c] with [Q = (ΘᵀΘ)^{-1/2}],
       before the damping and the inversion, and the result comes back through
       [Qᵀ]. The solve is a statement about the subspace the directions span,
       and it is basis-independent only once the basis is orthonormal — which is
       also what makes the [s_max] and [s_min] that {!damping} is relative to
       properties of the curvature rather than of the draw. Omit [gram] to solve
       in the sketch's own basis, unconsidered directions and all.
+
+      [q] is that transform already computed, as {!sketch_jit} returns it in
+      {!field-q}. It is then used as is and [gram] is ignored, which is how the
+      compiled path solves without factoring the Gram: the sketch whitens, the
+      solve only inverts the whitened GGN. The two whitenings agree to the
+      residual the Newton–Schulz iteration is held to.
 
       {b Note.} It computes wherever its arguments lie, eagerly, and that is
       what the library wants: an eager backend's spectral routine is the fast
@@ -441,6 +447,7 @@ module Optim : sig
     :  ?damping:damping
     -> ?preconditioner:preconditioner
     -> ?gram:'d Nx.float64_t
+    -> ?q:'d Nx.float64_t
     -> 'd Nx.float64_t
     -> 'd Nx.float64_t
     -> 'd Nx.float64_t
@@ -500,14 +507,23 @@ module Optim : sig
       across a training run, the directions come from the key the caller
       threads, the aux carries the new data, and [custom] carries the custom
       tangents, so a fresh subspace, a new batch or a new custom set costs
-      nothing. What comes back is everything the update needs and nothing that
-      needs a factorization. *)
+      nothing. What comes back is everything the update needs, the whitening
+      of the drawn basis included: the program computes [Q = (ΘᵀΘ)^{-1/2}] from
+      the Gram by Newton–Schulz, matmuls of order [k] and no factorization, so
+      the solve that follows factors nothing but the whitened GGN. The
+      iteration is held to a residual; a basis too ill-conditioned for it — a
+      dependent custom set, or [k] at the cap with a Gaussian draw — raises
+      rather than handing back a whitening it could not compute. *)
 
   type ('p, 'd) step_info =
     { loss : 'd Nx.float64_t (** The primal total, as a scalar. *)
     ; c : 'd Nx.float64_t (** C = Θᵀ∇c, shape [k]. *)
     ; ggn : 'd Nx.float64_t (** ΘᵀJᵀHJΘ, shape [k;k]. *)
-    ; gram : 'd Nx.float64_t (** ΘΘᵀ, shape [k;k]: {!field-gram} of [dirs]. *)
+    ; gram : 'd Nx.float64_t (** ΘᵀΘ, shape [k;k]: {!field-gram} of [dirs]. *)
+    ; q : 'd Nx.float64_t
+      (** [Q = (ΘᵀΘ)^{-1/2}], shape [k;k]: the whitening transform, computed in
+          the program by Newton–Schulz (no factorization compiles cheaply).
+          {!coordinates} takes it as [q] and whitens [ggn] and [c] with it. *)
     ; dirs : 'p (** Θ, the directions the sketch was measured along. *)
     }
 

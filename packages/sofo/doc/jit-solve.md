@@ -10,6 +10,14 @@ with `Nx.eigh`, and `Optim.update`, `Optim.update_jit`, `update_sketch` and
 `step` call it eagerly: the sketch and the shift are compiled, the solve in
 between is not. The note records why, and where "eager" runs.
 
+The whitening is no longer part of that. `Sofo.Optim.sketch_jit` computes
+`Q = (ΘᵀΘ)^{-1/2}` from the Gram inside the program by Newton–Schulz — matmuls
+of order `k`, no factorization — and `coordinates` takes it as `~q`, so the
+eager solve factorizes one matrix, the whitened GGN, where it used to factor two.
+The iteration is exact to rounding for the well-conditioned Gram a Gaussian
+draw produces, and refuses a basis it cannot whiten; see
+`inverse_sqrt_ns` in `lib/optim.ml`.
+
 The reason has changed three times. It began that an eigendecomposition could
 not be compiled at all; then that compiling one cost seconds and took a fixed
 sweep count; then that the compiled program was the slow one to replay. Now the
