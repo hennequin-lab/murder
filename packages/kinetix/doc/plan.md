@@ -13,12 +13,15 @@ over 16 suites. The two acceptance tables that were missing (M2's contact
 geometry and M5's stills) are now tests, and the raylib window and the munin
 entry point have their entry points.
 
-**One target is not met and it is the first thing to read.** §3a asks for
-≥ 10⁴ step-worlds/s with images, batched; the measured ceiling is 1.2 × 10³ at
-64 worlds, because 296 875 shape-pixel evaluations a frame is one core's work and
-`tolk`'s CPU backend is single-threaded. That is §8's question 2 — the training
-run's own batch size and rate — and it is the operator's to answer, not a
-tuning exercise. §M8 has the table.
+**The throughput target is met, on the GPU and only there.** §3a asks for
+≥ 10⁴ step-worlds/s with images, batched. One CPU core gives 1 357; the Radeon
+AI PRO R9700 in this machine gives **11 710 at 256 lanes**, where it crosses over
+at 64 and is 8.7× the host's rate at 256. The path is `bench/device.ml`: the
+step, the frame and the parameters are one `Rune.vmap` over one compiled
+program, with the parameters passed as arguments rather than closed over. On the
+host the same target is unreachable and always will be — `tolk`'s CPU backend is
+a single-threaded C program — so a training loop that wants it is a training
+loop that batches on the device. §3a and §M8 have the tables.
 
 `doc/log.md` has the milestone numbers and the deviations worth reading before the
 next pass: the `env_params` float32 round trip, the host-side sampler, the entity
@@ -186,7 +189,7 @@ over a body tree with a mass matrix and a factored solve, against Kinetix's
 impulse rows over a flat bag of bodies with closed-form manifolds, one tangent
 per contact, and a restitution target frozen at manifold time. That argument is
 ADR 1 and it has not changed. What has changed is that we no longer borrow its
-*scaffolding* either: `Mjc.Solver.solve_rows` is out (see §8, question 5) and
+*scaffolding* either: `Mjc.Solver.solve_rows` is out (§8, the block solver) and
 its viewer's backend is replaced by raylib used directly on our own raster.
 `mjc`'s patterns were still worth reading — fixed buffers with host structure
 and tensor parameters, `ptree` records, a compiled step with a shape key — and
@@ -210,7 +213,7 @@ gate rather than a good intention:
 | aimed cost | ≤ 1.5 × the physics step at `l` | M5's gate, measured in `bench/` |
 | measured cost | 0.93–1.20 × the compiled step at `l` | `bench/jit.ml`, M8 |
 | aimed throughput | ≥ 10⁴ step-worlds/s with images, batched | M8's gate |
-| measured throughput | 1222 images/s at 64 worlds, one core | `bench/batch.ml`, M8 |
+| measured throughput | **1 357/s** on one core, **11 710/s** on the GPU at 256 lanes | `bench/batch.ml`, `bench/device.ml` |
 
 Three consequences are designed in, not discovered later:
 
@@ -460,10 +463,8 @@ exactly; `mean_return` and `solve_rate` are the means over levels, not over
 attempts; `solve_rate_best_of_k` recovers `solve_rate` at `k = 1`. A tracked run
 writes `eval/*` keys and no others.
 
-**Demo.** `dune exec packages/kinetix/eval/bin/kinetix_eval.exe -- --suite s
---policy random --attempts 20 --munin`, then `dune exec -- munin runs`. (The
-path, not `kinetix-eval`: a hyphenated name is a `public_name`, which needs the
-`(package kinetix)` stanza of §8, question 4.)
+**Demo.** `dune exec -- kinetix-eval --suite s --policy random --attempts 20
+--munin`, then `dune exec -- munin runs`.
 
 ### M8 — the scan, the batch, and (optionally) gradients (L)
 
@@ -483,9 +484,8 @@ the ratio gate is met.
 The batch, `bench/batch.ml`, one compiled program per row: at 64 worlds a
 step-world costs **177 µs** and a step-world with an image **774 µs** — 0.24 and
 0.37 of the single-world cost — and a 256-step rollout runs at **5533
-step-worlds/s and 1222 images/s**. §3a's 10⁴ step-worlds/s with images is eight
-times away and is a question about cores, not about this code: see §8, question
-2.
+step-worlds/s and 1222 images/s**. On one core §3a's 10⁴ step-worlds/s with
+images is eight times away; on the GPU it is met at 256 lanes, which §8 records.
 
 #### Work order
 
@@ -550,7 +550,7 @@ the reference the agreement test compares against.
   runs at a stated cost per step-world and image; the number goes in the README
   and in `doc/log.md`. Stated: **180.7 µs a step-world, 818.4 µs with an image —
   5533 step-worlds/s, 1222 images/s**, compiling in 13.9 s. That is §3a's
-  ≥ 10⁴ target, unmet; see §8, question 2.
+  ≥ 10⁴ target: met on the GPU at 256 lanes, out of reach on one core (§8).
 
 #### Traps, in the order they will bite
 
@@ -596,14 +596,20 @@ subgradient at best. `Params` stays a `ptree` (it costs nothing and is the Raven
 idiom); the gradient work below is scope we *choose*, with its own statement of
 accuracy.
 
-**Gradients, if they are wanted (§8, question 3).** `Rune.grad` through
-`Step.run` and `Pixel.render` with respect to `Params`: `d(return)/d(dense_reward_scale)`
-against a central difference; `d(pixel)/d(gravity)` on a smooth world to `1e-4`;
-`d(pixel)/d(role colour)` is the covered-pixel mask, which tests the compositing
-order rather than calculus. State the accuracy on a corpus rather than making it
-look smooth, as `mjc` (`doc/adr/0013-convex-path.md`) does for MuJoCo: the active
-set and the reference face are branch decisions, so the gradient is a subgradient
-with a stated domain.
+**Gradients: not in scope, by decision (§8).** The reference does not
+differentiate its transition (`KinetixEnv.step` wraps the observation and the
+whole `EnvState` in `jax.lax.stop_gradient`; `jax.value_and_grad` appears only
+in the losses of PPO, SFL and the behaviour-cloning script), and this port is
+used for policy gradients, so nothing here differentiates the step. `Params`
+stays a `ptree` because a compiled program wants one, not because a gradient
+does; `Solver`'s doc says the sweep is straight-line tensor arithmetic and that
+its branches are frozen, which is a statement about the code and not a promise.
+The differentiability work the first cut of this plan sketched — `Rune.grad`
+through `Step.run` on smooth worlds, a differentiable `Level`, a block solver to
+make the friction implicit — is dropped with the question. Should it come back,
+the block solver's shape was `Solver.block : linear:[`Cholesky | `Batched] ->
+...` over the same row data, and the corpus statement of accuracy the block
+solver needed is in this plan's history.
 
 ## 6. Not in scope, and where each would go
 
@@ -641,63 +647,53 @@ with a stated domain.
   `mjc` checks this with a Python script in `doc-check`; this package must not —
   keep the gate in `litany` and `odoc`.
 
-## 8. Open questions for the operator
+## 8. Decisions
 
-1. **Parity fixtures.** A committed corpus of states recorded from JAX would let
-   M2/M3 be checked against the reference instead of against physical laws. It
-   needs one Python session *by a human*, once, and then never again. Do we want
-   it? The plan is written to work without it (that is what the acceptance tests
-   are), but parity is strictly better evidence. It matters more for the *pixel*
-   path than for physics: M5's anti-aliasing is our addition, so a parity check
-   there would have to compare with `antialias:false`.
-2. **The pixel budget numbers are still mine, not yours, and the throughput one
-   is now known to be out of reach on one core.** §3a states ≤ 1.5 × the physics
-   step at 125 × 125 and ≥ 10⁴ step-worlds/s with images. The first is met
-   (0.93–1.20). The second is not: `bench/batch.ml` measures **1222 images/s at
-   64 worlds**, eight times short, because 296 875 shape-pixel evaluations a
-   frame at ~2.6 ns each is one core's work and `tolk`'s CPU backend is a
-   single-threaded C program. Two ways out, and the choice is yours: replace the
-   number with the training run's own batch size × steps/s, or pay for
-   parallelism (sixteen independent programs, `Rune.pmap` over devices, a GPU).
-   The renderer is already at its memory floor; what is left is not tuning.
-3. **Is M8's gradient work wanted at all?** The reference does not use it (see
-   M8), and a subgradient through a contact-rich step is of limited value for
-   policy learning. The honest options are: (a) keep M8 as a batch/speed
-   milestone and drop the gradient, (b) keep the gradient as a Raven
-   demonstration on smooth worlds only, (c) go further and give the *level
-   parameters* a differentiable path through `Level` construction, which is the
-   one place a gradient plausibly pays (level design, not policy learning). Note
-   that the block solver is now a separate decision and no longer drags an `mjc`
-   dependency in with it.
-4. **The `(package kinetix)` stanza.** Not added, because it forces a
-   `./dev lock` and the package is private with no external dependency the lock
-   does not already have. It lands when the package is published or first needs
-   a dependency. The stanza is:
+The seven questions this section used to hold are answered. Each is recorded
+here with what it settled, because a decision that lives only in a conversation
+is one the next session reopens.
 
-   ```lisp
-   (package
-    (name kinetix)
-    (depends base nx rune ppx_ptree raylib munin (windtrap :with-test)))
-   ```
+| Question | Answer | Where it stands |
+| --- | --- | --- |
+| Parity fixtures: a corpus recorded from JAX? | **No.** The evidence is the closed-form contact table, the physical laws, the agreement test and the golden stills. | `test/test_collision.ml`, `test/test_step.ml`, `test/test_compiled.ml`, `test/test_golden.ml` |
+| The throughput target | **Met on the device, not on the host.** 10⁴ step-worlds/s with images: 1 357 on one core, 11 710 on the GPU at 256 lanes. | §3a, §M8, `bench/device.ml` |
+| Gradients through the step | **No.** The library is used for policy gradients; the transition is not differentiated. §M8's gradient work is dropped, and the block solver with it. | §M8's "not a Kinetix feature", `Solver`'s doc |
+| The `(package kinetix)` stanza | **Added**, with public libraries `kinetix`, `kinetix.render` and `kinetix.eval`, the public binary `kinetix-eval`, and a `dune.lock` that now includes it. | `dune-project`, `dune.lock` |
+| The block solver | **No**, with the gradients: it existed to make them differentiable. | — |
+| Pixel glyphs and anti-aliasing | **Ours**: derived glyphs and a one-pixel ramp, not the reference's atlas bitmaps. A policy trained here sees a slightly different image, and that is the accepted cost of an observation that moves smoothly. | `Pixel`'s doc |
+| PNG compression | **Stored deflate, for now.** Valid, dependency-free, three times the size a zlib still is, and 47 KB a still. A fixed-Huffman stage is an afternoon if the repository's figures ever want it. | `render/lib/png.ml` |
 
-5. **The block solver.** A "solve all contact rows at once" solver over a dense
-   box-constrained quadratic is the differentiable alternative to Gauss-Seidel;
-   it was going to reuse `Mjc.Solver.solve_rows` and no longer does. Writing one
-   is a week, changes the friction model to a pyramid of independent boxes, and
-   is only worth it if question 3 answers (b) or (c). If it is wanted, the shape
-   is `Solver.block : linear:[`Cholesky | `Batched] -> ...` over the same row
-   data.
-6. **Pixel glyphs and anti-aliasing.** M5 draws a joint as a dot and a thruster
-   as a triangle, and smooths boundaries by default; the reference blits a 6×6
-   and a 16×16 atlas glyph and has no anti-aliasing. A model trained on our
-   pixels sees a slightly different image from one trained on theirs. Is "same
-   geometry, derived glyphs, smoothed" the target (which is the plan), or do we
-   carry the three atlas bitmaps as constants?
-7. **PNG compression.** `Png` writes stored (uncompressed) deflate, which is
-   valid, dependency-free and about 3× the size of a zlib-compressed still. Is
-   that acceptable for the figures this package produces, or is a real deflate
-   (fixed-Huffman first, ~one dependency-free afternoon) wanted for the
-   repository's README images?
+### What the device measurement says
+
+`bench/device.ml`, `l`/`h4_cartpole`, this machine (Radeon AI PRO R9700,
+gfx1201, 16 cores), per step-world, best of a few rounds, each call synced by
+reading a scalar back:
+
+| lanes | host, step | gpu, step | host, step + image | gpu, step + image |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 767 us | 11 080 us | 1 386 us | 11 600 us |
+| 8 | 225 us | 1 465 us | 528 us | 1 602 us |
+| 64 | 161 us | **198 us** | 468 us | **232 us** |
+| 256 | 139 us | **64 us** | 737 us | **85 us** |
+
+Three readings. **One world is not a GPU's problem**: a step is ~140 kernels of
+a few hundred floats, and a launch costs more than the work, so the host wins
+below ~32 lanes by up to 14×. **The renderer is the opposite**: at 500 × 500 the
+GPU draws a frame in 0.86 ms against the host's 5.46 ms, because a frame is
+186 000 pixels of arithmetic per shape and that is what a GPU is for. And
+**the batch is where it pays**: at 256 lanes the GPU is 2.2× the host on the step
+and 8.7× on step + image, which is the whole of §3a's target.
+
+The programs are one `Rune.vmap` over `(params, state, control)` passed as
+*arguments* to the compiled function. That is not a stylistic choice: a lambda
+that closes over a device-typed value generalises its device before the call
+site can pin it, so a `vmap` written the way `test/test_compiled.ml` writes it
+(over a captured `physics`) compiles at the host and not on a device. `Step`
+already has the right shape — its parameters are arguments — and a batched
+environment should have it too.
+
+The GPU and the host agree exactly: 0 difference over 192 numbers of an
+8-lane batched step, and 0 over a single world's positions.
 
 ## 9. Picking the work up
 
@@ -715,21 +711,18 @@ with a stated domain.
 
 **What is left is not a milestone, it is three decisions and one experiment.**
 
-1. **§3a's throughput target** (≥ 10⁴ step-worlds/s with images; the measured
-   ceiling is 1.2 × 10³ on one core). Either the number is replaced by the
-   training run's own (§8, question 2), or the path is made parallel: sixteen
-   independent programs under a process pool, `Rune.pmap` over devices, or a
-   GPU. Do not tune the renderer further on this axis — it is already at the
-   memory floor of 296 875 shape-pixels a frame.
-2. **§8's question 3** — whether the gradient work is wanted at all — is
-   unchanged and unanswered.
-3. **§8's questions 1, 6 and 7** (parity fixtures, atlas glyphs, PNG
-   compression) are still open and none of them blocks anything.
-
-The experiment is the one item of M8's work order that was not run: **the
-device**. `bench/batch.ml` measures this CPU; `Nx.place` the state and the
-parameters and repeat the table on a GPU, where the renderer's
-bandwidth-bound shape becomes a different program rather than a faster one.
+1. **Put the training loop on the device.** The measurement says the GPU is the
+   only way to §3a's target and that it needs ≥ 64 lanes. What is missing is not
+   speed but shape: `Env.step` and `Step.step` are host-driven loops, and the
+   batched path that reaches 11 710 images/s is `Rune.vmap` over
+   `(params, state, control)` as arguments — which is `bench/device.ml`'s
+   `make_batched_step`. Whether `Env` grows a batched form or a training loop
+   calls the step directly is the next design question, and it is the only one
+   that stands between this package and a policy.
+2. **Nothing else.** §8 records the operator's answers to the seven questions:
+   parity fixtures are not wanted, the gradient work is not wanted, the block
+   solver goes with it, the package is proper, the derived glyphs and the
+   anti-aliasing stay, and the PNG encoder stays stored-deflate.
 
 Two things a next session will otherwise rediscover: `bench/jit.ml` and
 `bench/batch.ml` report *best of many rounds* with the median beside them
@@ -777,7 +770,7 @@ never happened — set `JITCACHE=0` when a compile time is the number you want.
   first cut of this plan: `geom.viz`/`hugin` cost a host round trip and a
   painter's algorithm per frame, which is not a pixel-training budget, and
   `mjc` is a different engine whose only genuine reuse was a solver path we are
-  not taking (§8, question 5). What survived from them is the architecture
+  not taking (§8). What survived from them is the architecture
   (`ptree` records, fixed buffers, compiled step, shape key) and `raylib` used
   directly.
 
@@ -806,4 +799,4 @@ never happened — set `JITCACHE=0` when a compile time is the number you want.
   CPU backend is a single-threaded C program. 5533 step-worlds/s without images
   and 1222 with, at 64 worlds, against the ≥ 10⁴ the section asks for. The
   renderer is at its memory floor; the number or the parallelism has to move, and
-  that is §8's question 2, which is the operator's.
+  that is §8's decision, and the GPU meets it.

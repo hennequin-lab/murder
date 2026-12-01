@@ -375,3 +375,58 @@ checked by making the reduction wrong — a mean over attempts fails the first, 
 
 The command line is still reachable only by path until §8's question 4 adds the
 package stanza and a `public_name`.
+
+## The device, and the seven decisions
+
+The plan's §8 asked seven questions; the operator answered them, and the
+answers are recorded there rather than here. What needed measuring was the
+second one — the throughput target was a guess calibrated on the reference's
+claims — and the machine it was measured on has an AMD Radeon AI PRO R9700
+(Navi 48, `gfx1201`), which is the processor `rig`'s AMD driver and `nx.amd`'s
+kernels target: RDNA4, and the one GPU the driver has run on alone.
+
+**It works, and it is exact.** `Rig_gpus.open_ "amd:0"` opens the card through
+Linux's `amdgpu` with no ROCm runtime — only `comgr`, from `/opt/rocm`, to
+compile the programs `Rune.jit` makes. A compiled step, a frame and a batched
+rollout run on it, and they agree with the host to the last bit: 0 difference
+over 192 numbers of an 8-lane batched step and 0 over a single world's
+positions.
+
+`bench/device.ml`, `l`/`h4_cartpole`, per step-world, best of a few rounds, each
+call synced by reading a scalar back:
+
+| lanes | host step | gpu step | host step + image | gpu step + image |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 767 us | 11 080 us | 1 386 us | 11 600 us |
+| 8 | 225 us | 1 465 us | 528 us | 1 602 us |
+| 64 | 161 us | 198 us | 468 us | 232 us |
+| 256 | 139 us | **64 us** | 737 us | **85 us** |
+
+**One world is not a GPU's problem.** A step at `l` is about 140 kernels over a
+few hundred floats, and a GPU launch costs more than one of them computes: the
+host wins below ~32 lanes, by 14x at one. The single-world table says the same
+from the other side — a step is 7.1 ms on the card against 0.70 ms on a core,
+while a *frame* at 500 × 500 is 0.86 ms against 5.46 ms, because a frame is
+186 000 pixels of arithmetic per shape and the card is idle waiting for no one.
+
+**The batch is where it pays, and it clears §3a.** At 256 lanes the card costs
+64 us a step-world and 85 us with an image: **15 500 step-worlds/s and 11 700
+images/s** against the host's 1 357, and the 10⁴ the plan guessed at is met —
+on the device, at ≥ 64 lanes, and nowhere on the host. §3a's number turned out to
+be a good guess about the *device* and a wrong one about the CPU.
+
+**The shape that reaches it is the one thing worth carrying forward.** The
+programs are one `Rune.vmap` over `(params, state, control)` passed as
+*arguments*; a lambda that closes over a device-typed value generalises its
+device before the call site can pin it, so the `vmap` that `test/test_compiled.ml`
+writes — over a captured `physics` — compiles at the host and not on a device.
+`Step` already has the right shape, because its parameters are arguments. A
+batched environment should too, and that is the one piece of work left between
+this package and a policy: not speed, shape.
+
+**The package is a package.** `dune-project` grew the `(package kinetix)` stanza,
+the three libraries are public as `kinetix`, `kinetix.render` and `kinetix.eval`,
+`kinetix-eval` is a public binary (so the plan's demo command works), and
+`dune.lock` was relocked — it is committed now, which the plan deferred until
+the package needed it. Relocking also moved the pinned opam-repository snapshot,
+which is the lock's business and not this package's.

@@ -15,10 +15,11 @@ of each level set compared byte for byte with a committed PNG. At the largest ca
 and a compiled frame 0.84–0.89 ms — a frame is 0.93–1.20 of a step, inside the
 budget — and each compiles in well under a second, the solver's sweeps, the
 joint and contact slots and every stage of the renderer being `Rune.scan`s
-rather than loops unrolled into the graph. Batched over 64 worlds a step-world
-costs 177 µs and 774 µs with an image: **5 533 step-worlds/s and 1 222 images/s**
-on one core. (§3a asks for 10⁴ images/s; that needs cores this backend does not
-use — see [`doc/plan.md`](doc/plan.md) §8, question 2.)
+rather than loops unrolled into the graph. Batched, it is the device that pays: on one
+core, 64 worlds cost 177 µs a step-world and 774 µs with an image (5 533
+step-worlds/s, 1 222 images/s); on a Radeon AI PRO R9700 at 256 worlds, **64 µs
+and 85 µs — 15 500 step-worlds/s and 11 700 images/s**, which is the throughput
+`doc/plan.md` §3a budgets, met on the device and nowhere on the host.
 [`doc/log.md`](doc/log.md) has the numbers;
 [`doc/plan.md`](doc/plan.md) the plan and the handoff;
 [`doc/notes/`](doc/notes) the reference's behaviour, file by file and formula by

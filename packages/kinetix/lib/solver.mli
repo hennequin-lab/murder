@@ -40,19 +40,15 @@
     [± (friction × normal impulse)] as a scalar, which is a pyramid with a
     square cross-section.
 
-    {b Differentiation.} The sweep is straight-line tensor arithmetic, so
-    {!Rune.grad} runs through it; the branches — a clamp that bites, a row that
-    is inactive — are frozen wherever the forward pass left them, which is the
-    usual subgradient of a projection. A caller that wants the derivative of a
-    *converged* solve, or that wants the friction coupling to be implicit
-    rather than a clamp on an accumulator, wants a block solver; see
-    [doc/plan.md] §M8.
-
-    This is offered because it costs nothing, not because the port owes it:
-    Kinetix's own step wraps the state in `jax.lax.stop_gradient`, and no
-    experiment in the reference differentiates a transition. The subgradient
-    is therefore a tool of ours, with the accuracy [`doc/plan.md`] §M8 asks it
-    to state. *)
+    {b Differentiation is not part of the contract.} The sweep is straight-line
+    tensor arithmetic, so {!Rune.grad} runs through it and the branches — a
+    clamp that bites, a row that is inactive — are frozen wherever the forward
+    pass left them. That is a property of how the code is written and not a
+    promise: Kinetix's own step wraps the state in `jax.lax.stop_gradient`, no
+    experiment in the reference differentiates a transition, and this package is
+    used for policy gradients, so [doc/plan.md] §8 records gradients as out of
+    scope. A caller that wants the derivative of a *converged* solve wants a
+    block solver, which that section also records as dropped. *)
 
 (** [warm_start ~pairing t] applies the impulses the previous step accumulated: twice
     the polygon-pair impulse, then the circle-polygon and circle-circle
