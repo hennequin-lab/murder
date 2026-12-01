@@ -1,5 +1,6 @@
 (library
  (name mjc)
+ (public_name mjc)
  (libraries base nx rune)
  (preprocess
   (pps ppx_ptree)))

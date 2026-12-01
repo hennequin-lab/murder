@@ -215,6 +215,8 @@
  (depends
   base
   nx
+  rune
+  ppx_ptree
   raylib)
  (allow_empty))
 
