@@ -3,4 +3,4 @@
  (modules test_metrics)
  (deps
   (source_tree ../../data))
- (libraries kinetix kinetix_eval base windtrap nx))
+ (libraries kinetix kinetix.eval base windtrap nx))

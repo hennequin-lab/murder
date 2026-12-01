@@ -55,7 +55,7 @@
 (tests
  (names test_png)
  (modules test_png)
- (libraries kinetix_render kinetix base windtrap nx))
+ (libraries kinetix.render kinetix base windtrap nx))
 
 (tests
  (names test_collision)
@@ -68,4 +68,4 @@
  (deps
   (source_tree fixtures)
   (source_tree ../data))
- (libraries kinetix kinetix_render base windtrap nx))
+ (libraries kinetix kinetix.render base windtrap nx))

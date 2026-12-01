@@ -1,3 +1,4 @@
 (library
  (name kinetix_eval)
+ (public_name kinetix.eval)
  (libraries base nx kinetix))
