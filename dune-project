@@ -23,7 +23,7 @@
 ; Move this SHA forward deliberately; dune.lock records the same commit.
 (pin
  (url
-  "git+https://github.com/raven-ml/raven.git#c17412beda27fb9292ac1695b861950501406788")
+  "git+https://github.com/raven-ml/raven.git#4b243d33b8105c97a7913fe7fd94007f3459f151")
  (package
   (name lz))
  (package
