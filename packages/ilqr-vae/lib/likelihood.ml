@@ -7,10 +7,23 @@ open Base
 open Nx
 open Types
 
+module Prepared = struct
+  type ('w, 'p, 'sh, 'tp, 'tc, 's) spec =
+    { shared : ('sh, 's) Nx.Ptree.t
+    ; trial_param : ('tp, 's) Nx.Ptree.t
+    ; trial_const : ('tc, 's) Nx.Ptree.t
+    ; prepare : 'p -> ('w, 's) value -> 'sh * 'tp * 'tc
+    ; logp_t : 'sh -> 'tp -> 'tc -> k:('w, 's) value -> x:('w, 's) value -> ('w, 's) value
+    }
+
+  type ('w, 'p, 's) t = T : ('w, 'p, 'sh, 'tp, 'tc, 's) spec -> ('w, 'p, 's) t
+end
+
 type ('w, 'p, 's) t =
   { n : int
   ; n_output : int
   ; structure : ('p, 's) Nx.Ptree.t
+  ; prepared : ('w, 'p, 's) Prepared.t
   ; init : ?key:'s Nx.Rng.key -> (float, 'w) Nx.dtype -> 'p
   ; logp_t :
       'p -> k:('w, 's) value -> x:('w, 's) value -> o:('w, 's) value -> ('w, 's) value
@@ -18,18 +31,34 @@ type ('w, 'p, 's) t =
   ; sample : 'p -> key:'s Nx.Rng.key -> mean:('w, 's) value -> ('w, 's) value
   }
 
-let make ~n ~n_output ~structure ~init ~logp_t ~mean ~sample () =
+let default_prepared ~structure ~logp_t =
+  Prepared.T
+    { shared = structure
+    ; trial_param = Nx.Ptree.unit
+    ; trial_const = Nx.Ptree.tensor
+    ; prepare = (fun p o -> p, (), o)
+    ; logp_t = (fun p () o ~k ~x -> logp_t p ~k ~x ~o)
+    }
+
+let make ?prepared ~n ~n_output ~structure ~init ~logp_t ~mean ~sample () =
   if n <= 0 then invalid_arg "Likelihood.make: n must be positive";
   if n_output <= 0 then invalid_arg "Likelihood.make: n_output must be positive";
-  { n; n_output; structure; init; logp_t; mean; sample }
+  let prepared =
+    match prepared with
+    | Some p -> p
+    | None -> default_prepared ~structure ~logp_t
+  in
+  { n; n_output; structure; prepared; init; logp_t; mean; sample }
 
 let n (l : ('w, 'p, 's) t) = l.n
 let n_output (l : ('w, 'p, 's) t) = l.n_output
 let structure (l : ('w, 'p, 's) t) = l.structure
+let prepared (l : ('w, 'p, 's) t) = l.prepared
 let init ?key dtype (l : ('w, 'p, 's) t) = l.init ?key dtype
 let logp_t (l : ('w, 'p, 's) t) = l.logp_t
 let mean (l : ('w, 'p, 's) t) = l.mean
 let sample (l : ('w, 'p, 's) t) = l.sample
+let log_2pi = Float.log (2.0 *. Float.pi)
 
 (* [randn ~at ?key dtype shape] is a standard normal draw at [at], from [key]
    when given and from the implicit random scope otherwise. *)
@@ -106,7 +135,40 @@ module Gaussian = struct
       let noise = Nx.Rng.normal_at (beside mean) ~key (Nx.dtype mean) (shape mean) in
       Infix.(mean + (noise * sqrt (exp p.log_variances)))
     in
-    make ~n ~n_output ~structure:(structure ()) ~init ~logp_t ~mean ~sample ()
+    (* Compress [n_output] channels to latent-space quadratic potentials once
+       per batch: [quad = Cᵀ R⁻¹ C] ([n; n]), [linear = (o − b) R⁻¹ C]
+       ([batch…; n]), and [constant] ([batch…]), so repeated evaluations in
+       iLQR and across Monte-Carlo samples scale with [n²] rather than
+       [n_output · n]. *)
+    let prepared : (w, ((float, w, 's) Nx.t, 's) params, 's) Prepared.t =
+      Prepared.T
+        { shared = Nx.Ptree.tensor
+        ; trial_param = Nx.Ptree.tensor
+        ; trial_const = Nx.Ptree.tensor
+        ; prepare =
+            (fun (p : (_, _) params) o ->
+              let open Infix in
+              let inv_var = exp (-p.log_variances) in
+              let weighted_c = p.c * unsqueeze ~axes:[ -1 ] inv_var in
+              let quad = matrix_transpose p.c *@ weighted_c in
+              let diff = o - p.bias in
+              let linear = diff *@ weighted_c in
+              let normalizer =
+                scalar_like o (Float.of_int n_output *. log_2pi) + sum p.log_variances
+              in
+              let constant =
+                (sum ~axes:[ -1 ] (diff * diff * inv_var) + normalizer) *$ -0.5
+              in
+              quad, linear, constant)
+        ; logp_t =
+            (fun quad linear constant ~k:_ ~x ->
+              let open Infix in
+              let quad_term = sum ~axes:[ -1 ] (x *@ quad * x) *$ -0.5 in
+              let lin_term = sum ~axes:[ -1 ] (x * linear) in
+              quad_term + lin_term + constant)
+        }
+    in
+    make ~prepared ~n ~n_output ~structure:(structure ()) ~init ~logp_t ~mean ~sample ()
 
   let place ~at p =
     Nx.Ptree.place
@@ -136,6 +198,23 @@ module Poisson = struct
 
         let walk = walk_params
       end)
+
+  module Shared = struct
+    type ('a, _) t =
+      { c : 'a
+      ; bias : 'a
+      ; gain_dt : 'a
+      }
+    [@@deriving ptree]
+  end
+
+  module Trial_const = struct
+    type ('a, _) t =
+      { o : 'a
+      ; log_factorial : 'a
+      }
+    [@@deriving ptree]
+  end
 
   let default_link x = Infix.(exp x +$ 1e-3)
 
@@ -186,7 +265,31 @@ module Poisson = struct
       ll - log_factorial
     in
     let sample _p ~key ~mean = cast (Nx.dtype mean) (Nx.Rng.poisson ~key mean) in
-    make ~n ~n_output ~structure:(structure ()) ~init ~logp_t ~mean ~sample ()
+    (* Precompute [exp log_gain · dt] and [Σ log(o!)] once per batch so neither
+       the iLQR iterations nor the Monte-Carlo samples re-evaluate [lgamma]. *)
+    let prepared : (w, ((float, w, 's) Nx.t, 's) params, 's) Prepared.t =
+      Prepared.T
+        { shared = Nx.Ptree.instantiate (module Shared)
+        ; trial_param = Nx.Ptree.unit
+        ; trial_const = Nx.Ptree.instantiate (module Trial_const)
+        ; prepare =
+            (fun (p : (_, _) params) o ->
+              let open Infix in
+              let sh =
+                { Shared.c = p.c; bias = p.bias; gain_dt = exp p.log_gain *$ dt }
+              in
+              let log_factorial = sum ~axes:[ -1 ] (Special.lgamma (o +$ 1.0)) in
+              sh, (), { Trial_const.o; log_factorial })
+        ; logp_t =
+            (fun (sh : (_, _) Shared.t) () (tc : (_, _) Trial_const.t) ~k:_ ~x ->
+              let open Infix in
+              let drive = readout sh.c x + sh.bias in
+              let rate = link drive * sh.gain_dt in
+              let ll = sum ~axes:[ -1 ] ((tc.o * log rate) - rate) in
+              ll - tc.log_factorial)
+        }
+    in
+    make ~prepared ~n ~n_output ~structure:(structure ()) ~init ~logp_t ~mean ~sample ()
 
   let place ~at p =
     Nx.Ptree.place

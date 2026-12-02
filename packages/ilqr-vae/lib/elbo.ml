@@ -30,8 +30,8 @@ let check_shape ~what expected t =
          (shape_string got))
 
 (* [time_major_axes ~time_axis rank] moves [time_axis] to the front, keeping
-   every other axis in order. The likelihood and prior scans walk axis 0, so
-   a batch-first tensor is transposed for the duration of the scan. *)
+   every other axis in order. The likelihood and prior maps walk axis 0, so a
+   batch-first tensor is transposed for the duration of the map. *)
 let time_major_axes ~time_axis rank =
   time_axis
   :: List.filter (List.init rank ~f:Fn.id) ~f:(fun axis -> not (Int.equal axis time_axis))
@@ -42,11 +42,10 @@ let transpose_time ~time_axis t =
 
 (* [log_prior model params ~x0 ~u] is the log density of the model's prior
    over the latents at a sample: one value per member of the sample batch. The
-   input prior is evaluated step by step, and only when the recognition infers
-   the inputs at all: a recognition that leaves them at the point mass at zero
-   has no input factor to weigh, and pricing the point mass would add a term
-   the bound does not contain. [u] is time-major, so its leading axis is
-   scanned and every trial and sample axis is a batch axis. *)
+   input prior is evaluated in parallel across steps, and only when the
+   recognition infers the inputs at all: a recognition that leaves them at the
+   point mass at zero has no input factor to weigh, and pricing the point mass
+   would add a term the bound does not contain. *)
 let log_prior
       (type w d l p e r)
       (model : (w, d, l, p, e, r, 's) Model.t)
@@ -71,14 +70,10 @@ let log_prior
     then (
       let u_by_time = transpose_time ~time_axis u in
       let ks = arange_at (beside u) (Model.dtype model) 0 t_steps 1 in
-      let _, by_step =
-        Rune.scan
-          Nx.Ptree.unit
-          Nx.Ptree.(pair tensor tensor)
-          Nx.Ptree.tensor
-          (fun () (u_k, k) ->
-             (), Prior.logp_t (Model.prior model) params.Model.prior ~k ~u:u_k)
-          ~init:()
+      let by_step =
+        Rune.vmap
+          Nx.Ptree.(pair tensor tensor @-> returns tensor)
+          (fun (u_k, k) -> Prior.logp_t (Model.prior model) params.Model.prior ~k ~u:u_k)
           (u_by_time, ks)
       in
       sum ~axes:[ 0 ] by_step)
@@ -154,29 +149,34 @@ let compute
       ~x0:posterior.Recognition.x0
       ~u:posterior.Recognition.u
   in
-  (* Observation [k] is emitted from the state reached by [k + 1] inputs. *)
+  (* Observation [k] is emitted from the state reached by [k + 1] inputs.
+     Observation potentials are computed once across [batch…; n_steps], moved to
+     time-major order, and scored in parallel over the horizon and samples. *)
   let z_by_time = transpose_time ~time_axis:batch_rank z in
   let z_next = slice [ R (1, t_steps + 1) ] z_by_time in
-  let data_by_time = transpose_time ~time_axis:batch_rank data in
+  let (Likelihood.Prepared.T prep) = Likelihood.prepared (Model.likelihood model) in
+  let sh, tp, tc = prep.prepare params.Model.likelihood data in
+  let tp_by_time =
+    Nx.Ptree.map prep.trial_param (fun _ t -> transpose_time ~time_axis:batch_rank t) tp
+  in
+  let tc_by_time =
+    Nx.Ptree.map prep.trial_const (fun _ t -> transpose_time ~time_axis:batch_rank t) tc
+  in
+  let broadcast_samples ptree tree =
+    Nx.Ptree.map ptree (fun _ t -> unsqueeze ~axes:[ batch_rank ] t) tree
+  in
   let ks = arange_at (beside data) (Model.dtype model) 0 t_steps 1 in
-  let _, likelihood_by_step =
-    Rune.scan
-      Nx.Ptree.unit
-      Nx.Ptree.(pair (pair tensor tensor) tensor)
-      Nx.Ptree.tensor
-      (fun () ((z_k, o_k), k) ->
-         (* [o_k] carries the trial axes and the observation axis; the singleton
-            added before that axis broadcasts it over the sample axis. *)
-         let o_k = unsqueeze ~axes:[ -2 ] o_k in
-         ( ()
-         , Likelihood.logp_t
-             (Model.likelihood model)
-             params.Model.likelihood
-             ~k
-             ~x:z_k
-             ~o:o_k ))
-      ~init:()
-      ((z_next, data_by_time), ks)
+  let step_ptree =
+    Nx.Ptree.(pair tensor (pair prep.trial_param (pair prep.trial_const tensor)))
+  in
+  let likelihood_by_step =
+    Rune.vmap
+      Nx.Ptree.(step_ptree @-> returns tensor)
+      (fun (z_k, (tp_k, (tc_k, k))) ->
+         let tp_k = broadcast_samples prep.trial_param tp_k in
+         let tc_k = broadcast_samples prep.trial_const tc_k in
+         prep.logp_t sh tp_k tc_k ~k ~x:z_k)
+      (z_next, (tp_by_time, (tc_by_time, ks)))
   in
   let log_likelihood_by_sample = sum ~axes:[ 0 ] likelihood_by_step in
   let log_prior_by_sample =

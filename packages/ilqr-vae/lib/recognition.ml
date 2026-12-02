@@ -625,9 +625,9 @@ module Iilqr = struct
      implicit VJP and nothing differentiates through the Riccati recursion or
      the Cholesky factorizations. *)
   let local
-        (type w d l e)
-        (problem : (w, (w, d, l, e, 's) gparams, 's) Dilqr.Problem.t)
-        (gp : (w, d, l, e, 's) gparams)
+        (type w theta)
+        (problem : (w, theta, 's) Dilqr.Problem.t)
+        (gp : theta)
         (params : ((w, 's) value, 's) params)
         ~(xs : (w, 's) value array)
         ~(us : (w, 's) value array)
@@ -660,21 +660,22 @@ module Iilqr = struct
     in
     initial, gaussian, tape
 
-  (* [solve_from problem gen gp ?u_init ?solve ~x0 data] is one encoder solve
-     from a given initial state: the trajectory's states and controls,
+  (* [solve_from problem gen theta ?u_init ?solve ~at ~x0 ()] is one encoder
+     solve from a given initial state: the trajectory's states and controls,
      unstacked. The problem is built by the caller. *)
   let solve_from
-        (type w d l e)
-        (p : (w, (w, d, l, e, 's) gparams, 's) Dilqr.Problem.t)
-        (gen : (w, d, l, e, 's) generative)
-        (gp : (w, d, l, e, 's) gparams)
+        (type w theta)
+        (p : (w, theta, 's) Dilqr.Problem.t)
+        (gen : (w, _, _, _, 's) generative)
+        (theta : theta)
         ?u_init
         ?(solve = default)
+        ~at
         ~(x0 : (w, 's) value)
-        (data : (w, 's) value)
+        ()
     =
     let inputs : (_, _) Dilqr.Problem.Inputs.t =
-      { theta = gp; x0; us0 = initial_controls gen ~at:(beside data) u_init }
+      { theta; x0; us0 = initial_controls gen ~at u_init }
     in
     match solve with
     | Adaptive { max_iter; conv_threshold } ->
@@ -683,6 +684,117 @@ module Iilqr = struct
       Dilqr.split_taus
         p
         (Dilqr.solve_fixed p ~max_iters:iters ~damping ?alphas ?c1 ?conv_threshold inputs)
+
+  (* The encoder control problem over precomputed observation potentials:
+     [likelihood_shared] and [likelihood_trial] enter [Dilqr]'s parameter tree
+     so the implicit VJP differentiates them, while [tc_one] holds detached
+     state-independent terms. *)
+  type ('d, 'sh, 'tp, 'e, 'i) solver_params =
+    { dynamics : 'd
+    ; likelihood_shared : 'sh
+    ; likelihood_trial : 'tp
+    ; encoder_prior : 'e
+    ; initial_prior : 'i
+    }
+
+  let solver_params_structure
+        (type w d l sh tp tc e)
+        (gen : (w, d, l, e, 's) generative)
+        (prep : (w, l, sh, tp, tc, 's) Likelihood.Prepared.spec)
+    : ((d, sh, tp, e, ((w, 's) value, 's) Initial.params) solver_params, 's) Nx.Ptree.t
+    =
+    Nx.Ptree.v (fun c r ->
+      let open Nx.Ptree.Walk in
+      let dynamics =
+        field c "dynamics" (structure (Dynamics.structure gen.dynamics)) r.dynamics
+      in
+      let likelihood_shared =
+        field c "likelihood_shared" (structure prep.shared) r.likelihood_shared
+      in
+      let likelihood_trial =
+        field c "likelihood_trial" (structure prep.trial_param) r.likelihood_trial
+      in
+      let encoder_prior =
+        field
+          c
+          "encoder_prior"
+          (structure (Prior.structure gen.encoder_prior))
+          r.encoder_prior
+      in
+      let initial_prior =
+        field c "initial_prior" (structure (Initial.structure ())) r.initial_prior
+      in
+      { dynamics; likelihood_shared; likelihood_trial; encoder_prior; initial_prior })
+
+  let prepared_problem
+        (type w d l sh tp tc e)
+        (gen : (w, d, l, e, 's) generative)
+        (prep : (w, l, sh, tp, tc, 's) Likelihood.Prepared.spec)
+        ~at
+        (tc_one : tc)
+    : ( w
+        , (d, sh, tp, e, ((w, 's) value, 's) Initial.params) solver_params
+        , 's )
+        Dilqr.Problem.t
+    =
+    let n = gen.n
+    and m = gen.m
+    and t_steps = gen.n_steps
+    and dtype = gen.dtype in
+    let zero = scalar_at at dtype 0.0
+    and one = scalar_at at dtype 1.0 in
+    let tc_last =
+      Nx.Ptree.map prep.trial_const (fun _ t -> slice [ I (t_steps - 1) ] t) tc_one
+    in
+    let take_step ptree idx tree =
+      Nx.Ptree.map ptree (fun _ t -> take ~axis:0 idx t) tree
+    in
+    let running_loss theta ~k ~x ~u =
+      let prior_term =
+        Infix.(-Prior.logp_t gen.encoder_prior theta.encoder_prior ~k ~u)
+      in
+      let index = cast int64 (maximum Infix.(k - one) zero) in
+      let tp_k = take_step prep.trial_param index theta.likelihood_trial in
+      let tc_k = take_step prep.trial_const index tc_one in
+      let likelihood_term =
+        Infix.(-prep.logp_t theta.likelihood_shared tp_k tc_k ~k ~x)
+      in
+      let initial_term = neg (Initial.logp theta.initial_prior x) in
+      Infix.(prior_term + where (Nx.equal k zero) initial_term likelihood_term)
+    in
+    let final_loss theta ~x =
+      let k = scalar_at at dtype (Float.of_int t_steps) in
+      let tp_last =
+        Nx.Ptree.map
+          prep.trial_param
+          (fun _ t -> slice [ I (t_steps - 1) ] t)
+          theta.likelihood_trial
+      in
+      neg (prep.logp_t theta.likelihood_shared tp_last tc_last ~k ~x)
+    in
+    { Dilqr.Problem.dtype
+    ; n
+    ; m
+    ; horizon = t_steps
+    ; free_initial = true
+    ; verbose = false
+    ; params = solver_params_structure gen prep
+    ; dynamics = (fun theta ~k ~x ~u -> Dynamics.dyn gen.dynamics theta.dynamics ~k ~x ~u)
+    ; running_loss
+    ; final_loss
+    }
+
+  let prepare_observations
+        (type w l sh tp tc)
+        (prep : (w, l, sh, tp, tc, 's) Likelihood.Prepared.spec)
+        (likelihood_params : l)
+        (data : (w, 's) value)
+    =
+    let sh, tp, tc = prep.prepare likelihood_params data in
+    let tc = Nx.Ptree.map prep.trial_const (fun _ t -> Rune.detach t) tc in
+    sh, tp, tc
+
+  let slice_trial ptree i tree = Nx.Ptree.map ptree (fun _ t -> slice [ I i ] t) tree
 
   (* What one trial's encoder solve leaves q: the mean it is centred on, the
      initial state's marginal Gaussian, and — when the covariance is the local
@@ -694,6 +806,45 @@ module Iilqr = struct
     ; initial : ('w, 's) initial
     ; local :
         ((float, 'w, 's) Dilqr.Lqr.Laplace.t * (float, 'w, 's) Dilqr.Lqr.tape) option
+    }
+
+  let solve_prepared
+        (type w d l sh tp tc e)
+        (gen : (w, d, l, e, 's) generative)
+        (gp : (w, d, l, e, 's) gparams)
+        (prep : (w, l, sh, tp, tc, 's) Likelihood.Prepared.spec)
+        ~(sh : sh)
+        ~(tp : tp)
+        ~(tc : tc)
+        ~(params : ((w, 's) value, 's) params)
+        ?u_init
+        ?solve
+        ~at
+        ()
+    =
+    let p = prepared_problem gen prep ~at tc in
+    let theta =
+      { dynamics = gp.dynamics
+      ; likelihood_shared = sh
+      ; likelihood_trial = tp
+      ; encoder_prior = gp.encoder_prior
+      ; initial_prior = gp.initial_prior
+      }
+    in
+    let laplace =
+      match params with
+      | Kron _ -> false
+      | Laplace _ -> true
+    in
+    let x0 = initial_guess gp in
+    let xs, us = solve_from p gen theta ?u_init ?solve ~at ~x0 () in
+    let initial, gaussian, tape = local p theta params ~xs ~us in
+    let mean_x0 = initial.mean
+    and mean_u = gaussian.Dilqr.Lqr.Laplace.nominal.Dilqr.Lqr.us in
+    { mean_x0
+    ; mean_u
+    ; initial
+    ; local = (if laplace then Some (gaussian, tape) else None)
     }
 
   (* [solve_trial gen gp ~params ?u_init ?solve data] is one trial's encoder
@@ -711,22 +862,10 @@ module Iilqr = struct
         ?solve
         (data : (w, 's) value)
     =
-    let p = problem gen data in
-    let laplace =
-      match params with
-      | Kron _ -> false
-      | Laplace _ -> true
-    in
-    let x0 = initial_guess gp in
-    let xs, us = solve_from p gen gp ?u_init ?solve ~x0 data in
-    let initial, gaussian, tape = local p gp params ~xs ~us in
-    let mean_x0 = initial.mean
-    and mean_u = gaussian.Dilqr.Lqr.Laplace.nominal.Dilqr.Lqr.us in
-    { mean_x0
-    ; mean_u
-    ; initial
-    ; local = (if laplace then Some (gaussian, tape) else None)
-    }
+    check_data ~n_steps:gen.n_steps ~n_output:gen.n_output data;
+    let (Likelihood.Prepared.T prep) = Likelihood.prepared gen.likelihood in
+    let sh, tp, tc = prepare_observations prep gp.likelihood data in
+    solve_prepared gen gp prep ~sh ~tp ~tc ~params ?u_init ?solve ~at:(beside data) ()
 
   (** [posterior_mean gen gp ~params ?u_init ?solve data] is the mean of [q]
       over the inputs, of shape [[n_steps; m]] — the iLQR solution. [u_init]
@@ -940,18 +1079,14 @@ module Iilqr = struct
             { init with Dilqr.Lqr.mean = Rune.detach init.Dilqr.Lqr.mean })
     }
 
-  let infer_one
+  let infer_from_solved
         (type w d l e)
         (gen : (w, d, l, e, 's) generative)
-        (gp : (w, d, l, e, 's) gparams)
         ~(params : ((w, 's) value, 's) params)
-        ?solve
         ~n_samples
         ~key
-        data
+        (solved : (w, 's) solved)
     =
-    check_data ~n_steps:gen.n_steps ~n_output:gen.n_output data;
-    let solved = solve_trial gen gp ~params ?solve data in
     match solved.local with
     | Some (gaussian, tape) ->
       (* The local model's Gaussian. [local] built the curvature factors and
@@ -989,37 +1124,24 @@ module Iilqr = struct
       in
       { x0; u; log_prob }
 
-  let mean_one
-        (type w d l e)
-        (gen : (w, d, l, e, 's) generative)
-        (gp : (w, d, l, e, 's) gparams)
-        ~params
-        ?solve
-        data
-    =
-    check_data ~n_steps:gen.n_steps ~n_output:gen.n_output data;
-    let solved = solve_trial gen gp ~params ?solve data in
+  let mean_from_solved (type w d l e) (gen : (w, d, l, e, 's) generative) solved =
     { x0 = reshape [| 1; gen.n |] solved.mean_x0
     ; u = reshape [| gen.n_steps; 1; gen.m |] solved.mean_u
     }
 
-  let log_prob_one
+  let log_prob_from_solved
         (type w d l e)
         (gen : (w, d, l, e, 's) generative)
-        (gp : (w, d, l, e, 's) gparams)
         ~(params : ((w, 's) value, 's) params)
-        ?solve
-        data
+        (solved : (w, 's) solved)
         (samples : (w, 's) samples)
     =
-    check_data ~n_steps:gen.n_steps ~n_output:gen.n_output data;
     check_samples
       ~caller:"Recognition.Iilqr.log_prob"
       ~n_steps:gen.n_steps
       ~n:gen.n
       ~m:gen.m
       samples;
-    let solved = solve_trial gen gp ~params ?solve data in
     match solved.local with
     | Some (gaussian, tape) ->
       (* The mean and the scale are live here: this is the diagnostic entry
@@ -1038,8 +1160,9 @@ module Iilqr = struct
         log_prob_u'
         + log_prob_initial solved.initial ~log_scale:(initial_log_scale params) samples.x0)
 
-  (* One iLQR solve per trial. The solve itself is unbatched; [Rune.vmap] maps
-     a fixed one over the flattened trial batch, and its implicit VJP is
+  (* One iLQR solve per trial. Observation potentials are precomputed once
+     across the whole mini-batch before the per-trial map; [Rune.vmap] then
+     maps a fixed solve over the flattened trial batch, and its implicit VJP is
      batched by the same map, so a mini-batch differentiates in one pass. The
      adaptive solve reads scalars on the host, so it runs one trial at a
      time. *)
@@ -1054,11 +1177,17 @@ module Iilqr = struct
         data
     =
     let dims = data_batch_dims ~n_steps:gen.n_steps ~n_output:gen.n_output data in
+    let at = beside data in
+    let (Likelihood.Prepared.T prep) = Likelihood.prepared gen.likelihood in
     if Array.is_empty dims
-    then infer_one gen gp ~params ?solve ~n_samples ~key data
+    then (
+      let sh, tp, tc = prepare_observations prep gp.likelihood data in
+      let solved = solve_prepared gen gp prep ~sh ~tp ~tc ~params ?solve ~at () in
+      infer_from_solved gen ~params ~n_samples ~key solved)
     else (
       let batch = batch_size dims in
       let flat_data = reshape [| batch; gen.n_steps; gen.n_output |] data in
+      let sh, tp, tc = prepare_observations prep gp.likelihood flat_data in
       match Option.value solve ~default with
       | Adaptive _ ->
         (* The adaptive solve reads scalars on the host, so it cannot run
@@ -1066,25 +1195,28 @@ module Iilqr = struct
         let keys = Nx.Rng.split ~n:batch key in
         let ps =
           Array.init batch ~f:(fun i ->
-            infer_one
-              gen
-              gp
-              ~params
-              ?solve
-              ~n_samples
-              ~key:keys.(i)
-              (slice [ I i ] flat_data))
+            let tp_i = slice_trial prep.trial_param i tp in
+            let tc_i = slice_trial prep.trial_const i tc in
+            let solved =
+              solve_prepared gen gp prep ~sh ~tp:tp_i ~tc:tc_i ~params ?solve ~at ()
+            in
+            infer_from_solved gen ~params ~n_samples ~key:keys.(i) solved)
         in
         stack_posterior ~dims ~n_samples ~n:gen.n ~n_steps:gen.n_steps ~m:gen.m ps
       | Fixed _ ->
         let keys = Nx.Rng.split_batch ~n:batch key in
+        let trial_ptree = Nx.Ptree.pair prep.trial_param prep.trial_const in
         let p =
           posterior_of_pair
             (Rune.vmap
-               Nx.Ptree.(pair tensor Nx.Rng.ptree @-> returns (posterior_structure ()))
-               (fun (data, key) ->
-                  posterior_to_pair (infer_one gen gp ~params ?solve ~n_samples ~key data))
-               (flat_data, keys))
+               Nx.Ptree.(
+                 pair trial_ptree Nx.Rng.ptree @-> returns (posterior_structure ()))
+               (fun ((tp_i, tc_i), key) ->
+                  let solved =
+                    solve_prepared gen gp prep ~sh ~tp:tp_i ~tc:tc_i ~params ?solve ~at ()
+                  in
+                  posterior_to_pair (infer_from_solved gen ~params ~n_samples ~key solved))
+               ((tp, tc), keys))
         in
         { x0 = unflat_x0 ~dims ~n_samples ~n:gen.n p.x0
         ; u = unflat_u ~dims ~n_steps:gen.n_steps ~n_samples ~m:gen.m p.u
@@ -1100,25 +1232,40 @@ module Iilqr = struct
         data
     =
     let dims = data_batch_dims ~n_steps:gen.n_steps ~n_output:gen.n_output data in
+    let at = beside data in
+    let (Likelihood.Prepared.T prep) = Likelihood.prepared gen.likelihood in
     if Array.is_empty dims
-    then mean_one gen gp ~params ?solve data
+    then (
+      let sh, tp, tc = prepare_observations prep gp.likelihood data in
+      mean_from_solved gen (solve_prepared gen gp prep ~sh ~tp ~tc ~params ?solve ~at ()))
     else (
       let batch = batch_size dims in
       let flat_data = reshape [| batch; gen.n_steps; gen.n_output |] data in
+      let sh, tp, tc = prepare_observations prep gp.likelihood flat_data in
       match Option.value solve ~default with
       | Adaptive _ ->
         let ss =
           Array.init batch ~f:(fun i ->
-            mean_one gen gp ~params ?solve (slice [ I i ] flat_data))
+            let tp_i = slice_trial prep.trial_param i tp in
+            let tc_i = slice_trial prep.trial_const i tc in
+            let solved =
+              solve_prepared gen gp prep ~sh ~tp:tp_i ~tc:tc_i ~params ?solve ~at ()
+            in
+            mean_from_solved gen solved)
         in
         stack_samples ~dims ~n_samples:1 ~n:gen.n ~n_steps:gen.n_steps ~m:gen.m ss
       | Fixed _ ->
+        let trial_ptree = Nx.Ptree.pair prep.trial_param prep.trial_const in
         let p =
           samples_of_pair
             (Rune.vmap
-               Nx.Ptree.(tensor @-> returns (samples_structure ()))
-               (fun data -> samples_to_pair (mean_one gen gp ~params ?solve data))
-               flat_data)
+               Nx.Ptree.(trial_ptree @-> returns (samples_structure ()))
+               (fun (tp_i, tc_i) ->
+                  let solved =
+                    solve_prepared gen gp prep ~sh ~tp:tp_i ~tc:tc_i ~params ?solve ~at ()
+                  in
+                  samples_to_pair (mean_from_solved gen solved))
+               (tp, tc))
         in
         { x0 = unflat_x0 ~dims ~n_samples:1 ~n:gen.n p.x0
         ; u = unflat_u ~dims ~n_steps:gen.n_steps ~n_samples:1 ~m:gen.m p.u
@@ -1134,8 +1281,13 @@ module Iilqr = struct
         (samples : (w, 's) samples)
     =
     let dims = data_batch_dims ~n_steps:gen.n_steps ~n_output:gen.n_output data in
+    let at = beside data in
+    let (Likelihood.Prepared.T prep) = Likelihood.prepared gen.likelihood in
     if Array.is_empty dims
-    then log_prob_one gen gp ~params ?solve data samples
+    then (
+      let sh, tp, tc = prepare_observations prep gp.likelihood data in
+      let solved = solve_prepared gen gp prep ~sh ~tp ~tc ~params ?solve ~at () in
+      log_prob_from_solved gen ~params solved samples)
     else (
       let batch = batch_size dims in
       let batch_rank = Array.length dims in
@@ -1149,6 +1301,7 @@ module Iilqr = struct
              (shape_string x0_shape));
       let n_samples = x0_shape.(batch_rank) in
       let flat_data = reshape [| batch; gen.n_steps; gen.n_output |] data in
+      let sh, tp, tc = prepare_observations prep gp.likelihood flat_data in
       let x0 = flat_x0 ~dims ~n_samples ~n:gen.n samples.x0 in
       let u = flat_u ~dims ~n_steps:gen.n_steps ~n_samples ~m:gen.m samples.u in
       let log_prob =
@@ -1159,18 +1312,26 @@ module Iilqr = struct
             ~axis:0
             (Array.to_list
                (Array.init batch ~f:(fun i ->
-                  log_prob_one
+                  let tp_i = slice_trial prep.trial_param i tp in
+                  let tc_i = slice_trial prep.trial_const i tc in
+                  let solved =
+                    solve_prepared gen gp prep ~sh ~tp:tp_i ~tc:tc_i ~params ?solve ~at ()
+                  in
+                  log_prob_from_solved
                     gen
-                    gp
                     ~params
-                    ?solve
-                    (slice [ I i ] flat_data)
+                    solved
                     { x0 = slice [ I i ] x0; u = slice [ I i ] u })))
         | Fixed _ ->
+          let trial_ptree = Nx.Ptree.pair prep.trial_param prep.trial_const in
           Rune.vmap
-            Nx.Ptree.(pair tensor (pair tensor tensor) @-> returns tensor)
-            (fun (data, (x0, u)) -> log_prob_one gen gp ~params ?solve data { x0; u })
-            (flat_data, (x0, u))
+            Nx.Ptree.(pair trial_ptree (pair tensor tensor) @-> returns tensor)
+            (fun ((tp_i, tc_i), (x0, u)) ->
+               let solved =
+                 solve_prepared gen gp prep ~sh ~tp:tp_i ~tc:tc_i ~params ?solve ~at ()
+               in
+               log_prob_from_solved gen ~params solved { x0; u })
+            ((tp, tc), (x0, u))
       in
       unflat_log_prob ~dims ~n_samples log_prob)
 

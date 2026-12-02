@@ -3035,6 +3035,179 @@ let test_structures () =
     recognition.u_readout_bias: a leaf
   |}
 
+(* ── observation potentials ──────────────────────────────────────────────── *)
+
+(* Wrap any likelihood in a plain [Likelihood.make] without [~prepared] so it
+   evaluates [logp_t] over all [n_output] channels at every step and sample,
+   giving an independent reference for both primal values and gradients. *)
+let raw_likelihood l =
+  L.make
+    ~n:(L.n l)
+    ~n_output:(L.n_output l)
+    ~structure:(L.structure l)
+    ~init:(fun ?key dtype -> L.init ?key dtype l)
+    ~logp_t:(L.logp_t l)
+    ~mean:(L.mean l)
+    ~sample:(L.sample l)
+    ()
+
+let check_tree_close ~msg ~tol structure got expected =
+  let g_leaves, _ = Nx.Ptree.flatten structure got in
+  let e_leaves, _ = Nx.Ptree.flatten structure expected in
+  List.iter2_exn g_leaves e_leaves ~f:(fun (Nx.P g) (Nx.P e) ->
+    let g_f = Nx.cast float64 g
+    and e_f = Nx.cast float64 e in
+    check_close ~msg ~tol g_f e_f)
+
+let test_observation_potentials () =
+  let at = Nx.Host.on in
+  let n = 3
+  and m = 2
+  and t_steps = 6
+  and n_output = 24
+  and batch = 3
+  and n_samples = 5 in
+  (* 1. Gaussian potentials compress [batch; t_steps; n_output] to [n; n],
+     [batch; t_steps; n] and [batch; t_steps], and match raw [logp_t] in value
+     and gradient under both Kron and Laplace recognitions. *)
+  let gauss = L.Gaussian.make ~at ~n ~n_output ~sigma2:0.7 ~bias:0.2 () in
+  let gauss_raw = raw_likelihood gauss in
+  let gp = L.init ~key:(Nx.Rng.key 701) dtype gauss in
+  let batch_gauss =
+    Nx.Rng.normal_at at ~key:(Nx.Rng.key 702) dtype [| batch; t_steps; n_output |]
+  in
+  (let (L.Prepared.T prep) = L.prepared gauss in
+   let sh, tp, tc = prep.prepare gp batch_gauss in
+   let leaves ptree x =
+     fst (Nx.Ptree.flatten ptree x) |> List.map ~f:(fun (Nx.P t) -> Nx.shape t)
+   in
+   equal
+     ~msg:"gaussian shared potential shape"
+     (list (array int))
+     [ [| n; n |] ]
+     (leaves prep.shared sh);
+   equal
+     ~msg:"gaussian linear potential shape"
+     (list (array int))
+     [ [| batch; t_steps; n |] ]
+     (leaves prep.trial_param tp);
+   equal
+     ~msg:"gaussian constant potential shape"
+     (list (array int))
+     [ [| batch; t_steps |] ]
+     (leaves prep.trial_const tc));
+  List.iter
+    [ "kron", Il.kron (); "laplace", Il.laplace ~damping:1e-3 () ]
+    ~f:(fun (label, covariance) ->
+      let dynamics = D.Linear_nonlinear.make ~at ~dt:0.05 ~tau:0.2 ~n ~nh:8 ~m ~phi () in
+      let prior = P.Student.make ~at ~m () in
+      let encoder_prior = P.Gaussian.make ~at ~m () in
+      let initial_prior = I.make ~mean:0.2 ~std:1.2 ~n () in
+      let recognition = Il.make ~at ~covariance ~n ~m ~n_steps:t_steps ~n_output () in
+      let model =
+        M.make
+          dtype
+          ~dynamics
+          ~likelihood:gauss
+          ~prior
+          ~encoder_prior
+          ~recognition
+          ~initial_prior
+          ()
+      in
+      let model_raw =
+        M.make
+          dtype
+          ~dynamics
+          ~likelihood:gauss_raw
+          ~prior
+          ~encoder_prior
+          ~recognition
+          ~initial_prior
+          ()
+      in
+      let params = M.init ~at ~key:(Nx.Rng.key 703) model in
+      let params = { params with M.likelihood = gp } in
+      (* Adaptive single-trial and batched posterior means agree. *)
+      let trial0 = slice [ I 0 ] batch_gauss in
+      let m1 = M.mean model params trial0
+      and m2 = M.mean model_raw params trial0 in
+      check_close ~msg:(label ^ " adaptive x0") ~tol:1e-10 m1.R.x0 m2.R.x0;
+      check_close ~msg:(label ^ " adaptive u") ~tol:1e-10 m1.R.u m2.R.u;
+      let mb1 = M.mean model params batch_gauss
+      and mb2 = M.mean model_raw params batch_gauss in
+      check_close ~msg:(label ^ " adaptive batch u") ~tol:1e-10 mb1.R.u mb2.R.u;
+      (* Compiled batched value_and_grad of loss_fixed agrees on every leaf. *)
+      let key = Nx.Rng.key 704 in
+      let step m =
+        Rune.jit
+          Nx.Ptree.(
+            M.structure m
+            @-> Nx.Rng.ptree
+            @-> tensor
+            @-> returns (pair tensor (M.structure m)))
+          (fun p k d ->
+             Rune.value_and_grad
+               (M.structure m)
+               (fun p -> El.loss_fixed m p ~iters:4 ~key:k ~n_samples d)
+               p)
+      in
+      let v1, g1 = step model params key batch_gauss in
+      let v2, g2 = step model_raw params key batch_gauss in
+      check_close ~msg:(label ^ " gaussian loss") ~tol:1e-10 v1 v2;
+      check_tree_close
+        ~msg:(label ^ " gaussian grads")
+        ~tol:1e-9
+        (M.structure model)
+        g1
+        g2);
+  (* 2. Poisson prepared likelihood matches raw [logp_t] in value and gradient
+     across a mini-batch of spike counts. *)
+  let pois = L.Poisson.make ~at ~dt:0.02 ~n ~n_output () in
+  let pois_raw = raw_likelihood pois in
+  let dynamics = D.Linear_nonlinear.make ~at ~dt:0.02 ~tau:0.1 ~n ~nh:8 ~m ~phi () in
+  let prior = P.Gaussian.make ~at ~m () in
+  let encoder_prior = P.Gaussian.make ~at ~m () in
+  let recognition =
+    Il.make
+      ~at
+      ~covariance:(Il.laplace ~damping:1e-3 ())
+      ~n
+      ~m
+      ~n_steps:t_steps
+      ~n_output
+      ()
+  in
+  let model_p =
+    M.make dtype ~dynamics ~likelihood:pois ~prior ~encoder_prior ~recognition ()
+  in
+  let model_p_raw =
+    M.make dtype ~dynamics ~likelihood:pois_raw ~prior ~encoder_prior ~recognition ()
+  in
+  let params_p = M.init ~at ~key:(Nx.Rng.key 705) model_p in
+  let spikes =
+    cast
+      dtype
+      (Nx.Rng.poisson
+         ~key:(Nx.Rng.key 706)
+         (full_at at dtype [| batch; t_steps; n_output |] 1.5))
+  in
+  let key = Nx.Rng.key 707 in
+  let vp1, gp1 =
+    Rune.value_and_grad
+      (M.structure model_p)
+      (fun p -> El.loss_fixed model_p p ~iters:4 ~key ~n_samples spikes)
+      params_p
+  in
+  let vp2, gp2 =
+    Rune.value_and_grad
+      (M.structure model_p_raw)
+      (fun p -> El.loss_fixed model_p_raw p ~iters:4 ~key ~n_samples spikes)
+      params_p
+  in
+  check_close ~msg:"poisson loss" ~tol:1e-10 vp1 vp2;
+  check_tree_close ~msg:"poisson grads" ~tol:1e-9 (M.structure model_p) gp1 gp2
+
 (* ────────────────────────────────────────────────────────────────────────── *)
 
 let () =
@@ -3083,4 +3256,5 @@ let () =
        ; test "placement" test_placement
        ; test "placing parameters" test_place
        ; test "structures" test_structures
+       ; test "observation potentials" test_observation_potentials
        ])

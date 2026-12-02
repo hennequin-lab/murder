@@ -15,7 +15,7 @@
     transformations walk, the functions that take its parameters, and how to
     draw those parameters. The parameters themselves are a value of their own,
     made by {!val-init}. Everything below is differentiable and traceable. [k]
-    is a tensor, because the encoder's cost runs under [Rune.scan]; a
+    is a tensor, because the encoder's cost runs under [Rune.vmap]; a
     stationary prior — every prior in this module — ignores it. *)
 
 open Types

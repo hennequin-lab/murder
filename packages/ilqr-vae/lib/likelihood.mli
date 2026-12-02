@@ -33,15 +33,51 @@ open Types
     and no tensor. *)
 type ('w, 'p, 's) t
 
-(** [make ~n ~n_output ~structure ~init ~logp_t ~mean ~sample ()] is the
-    likelihood those describe, and the way to write one the library does not
-    ship. [n] and [n_output] are the state and observation dimensions,
-    [structure] is how the parameters are walked, [init] draws them, and the three
-    maps are the density, the readout and the sampler.
+(** Precomputed observation potentials and normalizers for repeated evaluation
+    across iLQR iterations and Monte-Carlo state draws.
+
+    Given parameters [p : 'p] and observations [o] of shape
+    [[batch…; n_output]], [prepare p o] splits what [logp_t] needs into three
+    parameter trees:
+
+    - [shared] (['sh]): parameter-dependent tensors shared across every trial
+      and step (such as [Cᵀ R⁻¹ C] of shape [[n; n]] for {!Gaussian}), with no
+      leading [batch…] axes;
+    - [trial_param] (['tp]): parameter-dependent per-observation tensors whose
+      leading axes match [batch…] (such as [(o − b) R⁻¹ C] of shape
+      [[batch…; n]] for {!Gaussian}, or [()] when none);
+    - [trial_const] (['tc]): state-independent per-observation tensors whose
+      leading axes match [batch…] (such as the observation quadratic and
+      log-determinant normalizer for {!Gaussian}, or [(o, Σ log o!)] for
+      {!Poisson}).
+
+    Inside the iLQR encoder, only [shared] and [trial_param] enter the control
+    problem's differentiable parameters, while [trial_const] is detached
+    because state-independent terms contribute neither gradient nor curvature
+    in [x]; in {!Elbo.compute}, all three stay live. *)
+module Prepared : sig
+  type ('w, 'p, 'sh, 'tp, 'tc, 's) spec =
+    { shared : ('sh, 's) Nx.Ptree.t
+    ; trial_param : ('tp, 's) Nx.Ptree.t
+    ; trial_const : ('tc, 's) Nx.Ptree.t
+    ; prepare : 'p -> ('w, 's) value -> 'sh * 'tp * 'tc
+    ; logp_t : 'sh -> 'tp -> 'tc -> k:('w, 's) value -> x:('w, 's) value -> ('w, 's) value
+    }
+
+  type ('w, 'p, 's) t = T : ('w, 'p, 'sh, 'tp, 'tc, 's) spec -> ('w, 'p, 's) t
+end
+
+(** [make ?prepared ~n ~n_output ~structure ~init ~logp_t ~mean ~sample ()] is
+    the likelihood those describe, and the way to write one the library does
+    not ship. [n] and [n_output] are the state and observation dimensions,
+    [structure] is how the parameters are walked, [init] draws them, and the
+    three maps are the density, the readout and the sampler. When [prepared] is
+    omitted, observations are carried verbatim and scored with [logp_t].
 
     Raises [Invalid_argument] if [n] or [n_output] is not positive. *)
 val make
-  :  n:int
+  :  ?prepared:('w, 'p, 's) Prepared.t
+  -> n:int
   -> n_output:int
   -> structure:('p, 's) Nx.Ptree.t
   -> init:(?key:'s Nx.Rng.key -> (float, 'w) Nx.dtype -> 'p)
@@ -62,6 +98,9 @@ val n_output : ('w, 'p, 's) t -> int
 
 (** [structure l] is the [Nx.Ptree.t] of its parameters. *)
 val structure : ('w, 'p, 's) t -> ('p, 's) Nx.Ptree.t
+
+(** [prepared l] is [l]'s precomputed observation representation. *)
+val prepared : ('w, 'p, 's) t -> ('w, 'p, 's) Prepared.t
 
 (** [init ?key dtype l] draws the parameters a fresh model starts from, at the
     placement the description was made at. [key] defaults to the current random
