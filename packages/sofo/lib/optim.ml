@@ -10,10 +10,13 @@
    Two halves, and the split is forced by the hardware rather than chosen:
 
    - the *sketching* half is differentiable and compiles, so [sketch_jit]
-     wraps the (key, aux, params) → (loss, c, C, G̃, Θ, gram) computation in
-     [Rune.jit];
-   - the *update* half needs the eigendecomposition of the sketched GGN, which
-     is the one thing worth neither compiling nor copying. Raven lowers
+     wraps the (key, aux, params) → (loss, c, C, G̃, Θ, gram, Q) computation in
+     [Rune.jit]. The whitening transform Q = (ΘᵀΘ)^{-1/2} is computed there, by
+     Newton–Schulz — matmuls of order k and no factorization — so the eager
+     solve that follows receives an already-orthonormal basis;
+   - the *update* half needs the eigendecomposition of the whitened sketched
+     GGN, which is the one thing worth neither compiling nor copying. Raven
+     lowers
      [Nx.eigh] under [Rune.jit] to Jacobi rotations, while every eager backend
      carries a blocked routine instead — LAPACK's on the host, and on a GPU
      Jacobi only up to order 32, bidiagonalization and QR past it (measured in
@@ -354,6 +357,82 @@ let inverse_sqrt (z : 'd Nx.float64_t) : 'd Nx.float64_t =
   let inv_sqrt = rsqrt s in
   Infix.(u * reshape [| 1; k |] inv_sqrt *@ transpose u)
 
+(* [inverse_sqrt_ns z] is the same transform by Newton–Schulz, for the path
+   that compiles: [z] is factored by no one, and every step is a matmul of
+   order k, so [sketch_jit] can return Q with the sketch instead of leaving the
+   Gram to the eager solve. The iteration is the classical one for the inverse
+   square root,
+
+     X ← (3 X − X (X z X)) / 2,
+
+   which converges to [z^{-1/2}] quadratically from any [X] with
+   [X z X] in (0, 3). [X₀ = I / sqrt(‖z‖_∞)] puts it in (0, 1]: for a symmetric
+   [z], the greatest absolute row sum bounds the spectral radius from above
+   (Gershgorin), so no step can overshoot.
+
+   The convergence rate is the basis's condition number, not the matrix's size:
+   an eigenvalue [λ] resolves once [X]'s component for it has grown by
+   [sqrt(‖z‖_∞ / λ)], which takes about [log(‖z‖_∞ / λ) / log(3/2)] steps and
+   then a few quadratic ones. Sixteen steps whiten a Gaussian sketch to
+   rounding — its Gram is well conditioned, condition
+   ~((1+√(k/P))/(1−√(k/P)))², a few units at the widths the method uses — and
+   leave a few 1e-4 at the cap, where a square draw is ill-conditioned. The
+   check is the residual [‖Q z Q − I‖_∞], the only conditioning information the
+   iteration has: it is ~1 for a rank-deficient basis (a dependent custom set),
+   and it grows when the small end is unresolved, or when rounding breaks the
+   iteration down at a condition number in the millions. The guard refuses that
+   failure; the residual itself is what bounds the whitening's accuracy.
+
+   The eager entry points keep {!inverse_sqrt}: there a factorization is exact,
+   cheap and free of a step count, and [doc/jit-solve.md] records why a
+   compiled one is not. The two agree to the residual the iteration is held
+   to. *)
+let inverse_sqrt_ns (z : 'd Nx.float64_t) : 'd Nx.float64_t =
+  let k = (shape z).(0) in
+  let at = beside z in
+  let eye = eye_at at float64 k in
+  let lambda = max (sum (abs z) ~axes:[ 1 ]) in
+  Nx.check
+    Nx.Ptree.tensor
+    Infix.(lambda >$ 0.0)
+    lambda
+    (fun _ lambda ->
+       invalid_arg
+         (Printf.sprintf
+            "Sofo.Optim: the drawn directions cannot be whitened — their Gram matrix is \
+             zero (its greatest row sum is %g), so there is no basis to orthonormalize."
+            (item [] lambda)));
+  let steps = 16 in
+  let rec iterate n q =
+    if n = 0
+    then q
+    else (
+      let qzq = Infix.(q *@ (z *@ q)) in
+      iterate (n - 1) Infix.((q *$ 1.5) - (q *@ qzq *$ 0.5)))
+  in
+  let q0 = Infix.(eye * reshape [| 1; 1 |] (rsqrt lambda)) in
+  let q = iterate steps q0 in
+  (* The iteration preserves symmetry in exact arithmetic; rounding does not,
+     and the solve reads [Q] on both sides. *)
+  let q = Infix.((q + transpose q) *$ 0.5) in
+  let residual = max (abs Infix.((q *@ (z *@ q)) - eye)) in
+  Nx.check
+    Nx.Ptree.tensor
+    Infix.(residual <$ 1e-2)
+    residual
+    (fun _ residual ->
+       let residual = item [] residual in
+       invalid_arg
+         (Printf.sprintf
+            "Sofo.Optim: the drawn directions cannot be whitened by the Newton–Schulz \
+             iteration — their Gram matrix is rank-deficient or too ill-conditioned for \
+             %d steps (the residual ‖Q z Q − I‖ is %.2g). A Gaussian sketch needs k well \
+             below the number of float parameters; a custom set must be linearly \
+             independent, and not too nearly so."
+            steps
+            residual));
+  q
+
 (* ── the update (Alg. 1, lines 10–12) ────────────────────────────────────── *)
 
 (* z = U (S + γ I)^{-p} Uᵀ C, from the spectrum of the sketched GGN, with γ set
@@ -365,21 +444,27 @@ let inverse_sqrt (z : 'd Nx.float64_t) : 'd Nx.float64_t =
    [gram] whitens before it solves. The sketched GGN is the curvature of the
    sampled subspace expressed in whatever basis the draw happened to produce,
    so it says what the loss does only once that basis is orthonormal:
-   G̃ ← Q G̃ Qᵀ and C ← Q C with Q = (ΘΘᵀ)^{-1/2}, and the coordinates come back
-   through Qᵀ so that [apply] of them is the step. The whitening belongs here,
-   with the Gram handed in, rather than on the directions themselves: that owns
-   the Gram's own factorization, which is wanted once per step either way, and
-   keeps [directions] a draw. *)
+   G̃ ← Q G̃ Qᵀ and C ← Q C with Q = (ΘᵀΘ)^{-1/2}, and the coordinates come back
+   through Qᵀ so that [apply] of them is the step. The eager entry points own
+   that factorization, because it is wanted once per step either way and it
+   keeps [directions] a draw; the compiled path hands the transform in as [q],
+   which [sketch_jit] computes by Newton–Schulz while the sketch runs.
+   [q], when given, is used as is and [gram] is ignored. *)
 let coordinates
       ?(damping : damping = `Relative_from_top 1e-6)
       ?(preconditioner : preconditioner = `Inverse)
       ?gram
+      ?q
       (ggn : 'd Nx.float64_t)
       (c : 'd Nx.float64_t)
   : 'd Nx.float64_t
   =
   let k = (shape c).(0) in
-  let q = Option.map inverse_sqrt gram in
+  let q =
+    match q with
+    | Some _ -> q
+    | None -> Option.map inverse_sqrt gram
+  in
   let ggn =
     match q with
     | None -> ggn
@@ -512,6 +597,7 @@ type ('p, 'd) step_info =
   ; c : 'd Nx.float64_t
   ; ggn : 'd Nx.float64_t
   ; gram : 'd Nx.float64_t
+  ; q : 'd Nx.float64_t
   ; dirs : 'p
   }
 
@@ -534,6 +620,7 @@ let sketch_jit
       ; c : 'd Nx.float64_t
       ; ggn : 'd Nx.float64_t
       ; gram : 'd Nx.float64_t
+      ; q : 'd Nx.float64_t
       }
     [@@deriving ptree]
   end
@@ -542,7 +629,8 @@ let sketch_jit
     let dirs = directions p ~key ?custom ~k params in
     let k = Sketch.k_of p dirs in
     let sk = Sketch.run p (fun params -> loss params aux) params dirs in
-    Out.{ loss = sk.loss; c = sk.c; ggn = sk.ggn; gram = gram p ~k dirs }, dirs
+    let gram = gram p ~k dirs in
+    Out.{ loss = sk.loss; c = sk.c; ggn = sk.ggn; gram; q = inverse_sqrt_ns gram }, dirs
   in
   let f =
     Rune.jit
@@ -557,7 +645,7 @@ let sketch_jit
     let aux = place_all a placement aux in
     let params = place_all p placement params in
     let out, dirs = f key aux custom params in
-    { loss = out.loss; c = out.c; ggn = out.ggn; gram = out.gram; dirs }
+    { loss = out.loss; c = out.c; ggn = out.ggn; gram = out.gram; q = out.q; dirs }
 
 (* [params - lr * Θ z], compiled, so it runs where the parameters and the
    directions live. [z] and [lr] are inputs of the program, not constants of
@@ -614,7 +702,7 @@ let update_jit
       coordinates
         ?damping
         ?preconditioner
-        ~gram:(place at o.gram)
+        ~q:(place at o.q)
         (place at o.ggn)
         (place at o.c)
     in

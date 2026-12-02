@@ -23,11 +23,13 @@ The library splits along what can be compiled:
   `Sofo.softmax_ce`); a mark is a unit-result `Rune.custom_jvp` whose rule
   gathers the prediction's lanes with `Rune.lanes` and adds the block `YᵀHY` to
   a `Rune.Total` the sketch driver collects. The result is the loss, the
-  gradient sketch `C = Θᵀ∇c`, `G̃`, and the sampled directions `Θ`. This half
+  gradient sketch `C = Θᵀ∇c`, `G̃`, the sampled directions `Θ`, and the
+  whitening `Q = (ΘᵀΘ)^{-1/2}` — computed in the program by Newton–Schulz, so
+  the solve that follows factors nothing but the sketched GGN. This half
   differentiates, and it jits (`Sofo.Optim.sketch_jit`).
 - **Updating** (`Sofo.Optim`) — Algorithm 1's damped subspace solve
   `θ ← θ − η·Θ·U(S + γI)⁻¹UᵀC`, and the shift. The solve needs the
-  eigendecomposition of the symmetric `G̃`. That compiles — `Nx.eigh` is lowered
+  eigendecomposition of the whitened `G̃` — the one factorization left. That compiles — `Nx.eigh` is lowered
   to Jacobi rotations and `Rune.jit` traces it — but the eager kernel is the
   fast one: every backend (`nx.cpu`, `nx.cuda`, `nx.amd`) carries a blocked
   routine — LAPACK's on the host, and on a GPU Jacobi only up to order 32,
@@ -205,7 +207,7 @@ How to read it:
    _inside_ it, from the key input, so replaying it each step samples a fresh
    128-dimensional subspace without retracing.
 5. **The loop replays, solves, steps.** One compiled call produces the loss, `C`,
-   `G̃`, the Gram ΘΘᵀ and Θ; `Sofo.Optim.update_jit` solves eagerly from those
+   `G̃`, the Gram ΘᵀΘ and Θ; `Sofo.Optim.update_jit` solves eagerly from those
    numbers — by the backend where they lie: the example mints its set with
    `nx.cuda`/`nx.amd` kernels for a GPU they compute on, and without kernels
    for one they do not, which brings the k-sized matrices back to the host —

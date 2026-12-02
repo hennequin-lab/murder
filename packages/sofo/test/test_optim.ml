@@ -520,6 +520,14 @@ let test_whitening_makes_the_step_independent_of_the_basis () =
          (max_abs Infix.(sa.w - p.w)))
     (max_abs Infix.(sa.w - sb.w) > 0.01 *. max_abs Infix.(sa.w - p.w))
 
+let test_whitening_refuses_a_rank_deficient_gram () =
+  (* The eager path: no inverse square root exists for a singular Gram, and the
+     solve says so instead of returning infinities. *)
+  let gram = zeros f64 [| k; k |] in
+  let ggn = eye f64 k in
+  let c = ones f64 [| k |] in
+  raises_match Exn.invalid_arg (fun () -> ignore (Sofo.Optim.coordinates ~gram ggn c))
+
 let test_k_is_capped_at_the_parameter_count () =
   (* k orthonormal directions need k dimensions to live in. Asking for more
      lanes than there are float parameters is capped instead of producing a
@@ -686,6 +694,51 @@ let test_compiled_sketch_with_a_prediction_curvature () =
     ~msg:"G̃ from a curvature of the prediction"
     (to_array out.ggn)
     sk.ggn
+
+let test_compiled_whitening_is_the_inverse_sqrt () =
+  (* [sketch_jit] returns Q = (ΘΘᵀ)^{-1/2}, computed in the program by
+     Newton–Schulz, so the eager solve has nothing left to factor but the GGN.
+     Two things follow: Q whitens the Gram it came with, and the solve that
+     takes it as [q] gives the coordinates the solve that whitens the Gram
+     itself gives. *)
+  let p = params () in
+  let step = Sofo.Optim.sketch_jit ~k:6 Nx.Host.on params_ptree Nx.Ptree.unit loss_c in
+  let out = step ~key ~aux:() p in
+  let k = (Nx.shape out.c).(0) in
+  check_arr
+    ~eps:1e-12
+    ~msg:"Q whitens the Gram it came with"
+    (to_array (eye_at (Nx.beside out.gram) float64 k))
+    Infix.(out.q *@ (out.gram *@ out.q));
+  let c =
+    create f64 [| k |] (Array.init k (fun i -> if i mod 2 = 0 then 1.0 else -0.5))
+  in
+  let via_q = Sofo.Optim.coordinates ~damping:(`Absolute 0.1) ~q:out.q out.ggn c in
+  let via_gram =
+    Sofo.Optim.coordinates ~damping:(`Absolute 0.1) ~gram:out.gram out.ggn c
+  in
+  check_arr
+    ~eps:1e-9
+    ~msg:"the sketch's whitening is the solve's"
+    (to_array via_gram)
+    via_q
+
+let test_compiled_whitening_refuses_a_dependent_custom_set () =
+  (* Two custom tangents that are the same direction span one dimension
+     between them, so the Gram has no inverse square root. The Newton–Schulz
+     residual says so rather than handing back a whitening it could not
+     compute — the same refusal the eigendecomposition makes in the eager
+     path. *)
+  let p = params () in
+  let t =
+    { w = full f64 [| d; o |] 1.0
+    ; v = full f32 [| d; 1 |] 2.0
+    ; tag = zeros Nx.int32 [| 2 |]
+    }
+  in
+  let custom = Sofo.Optim.tangents params_ptree [ t; t ] in
+  let step = Sofo.Optim.sketch_jit ~k:4 Nx.Host.on params_ptree Nx.Ptree.unit loss_c in
+  raises_match Exn.invalid_arg (fun () -> ignore (step ~key ~aux:() ~custom p))
 
 let test_compiled_k_is_capped () =
   let p = params () in
@@ -922,6 +975,7 @@ let tests =
       "whitening the basis"
       [ test "gram accumulates leafwise" test_gram_of_constant_directions
       ; test "k is capped at the parameter count" test_k_is_capped_at_the_parameter_count
+      ; test "a singular Gram is refused" test_whitening_refuses_a_rank_deficient_gram
       ; test
           "the step does not depend on the basis"
           test_whitening_makes_the_step_independent_of_the_basis
@@ -949,6 +1003,12 @@ let tests =
       ; test "jitted sketch matches eager" test_jitted_sketch_matches_eager
       ; test "custom is a compiled input" test_compiled_custom_is_an_input
       ; test "compiled k is capped" test_compiled_k_is_capped
+      ; test
+          "compiled whitening is the inverse sqrt"
+          test_compiled_whitening_is_the_inverse_sqrt
+      ; test
+          "compiled whitening refuses a dependent set"
+          test_compiled_whitening_refuses_a_dependent_custom_set
       ; test "compiled custom matches eager" test_compiled_custom_matches_eager
       ; test "a compiled loop trains" test_compiled_loop_trains
       ; test "aux reaches the loss" test_compiled_aux_reaches_the_loss
