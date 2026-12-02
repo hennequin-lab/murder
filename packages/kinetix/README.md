@@ -7,11 +7,13 @@ a port of [FLAIROx/Kinetix](https://github.com/FlairOx/Kinetix) and of the engin
 it embeds, [Jax2D](https://github.com/MichaelTMatthews/Jax2D), to OCaml on
 `nx`/`rune`. There is no Python anywhere in the build or the run.
 
-**Status: M1–M8 implemented, M9 (a differentiable rollout) specified.** A level file reads and writes back byte for byte,
-the engine steps, the pixel renderer draws, the environment runs episodes, and
-both samplers produce playable levels. `./dev check` is green and the package's
-suite is 78 tests over 16 suites, from the closed-form contact table to a still
-of each level set compared byte for byte with a committed PNG. At the largest capacity a compiled step costs 0.74–0.91 ms
+**Status: M1–M9 implemented.** A level file reads and writes back byte for byte,
+the engine steps and differentiates, the pixel renderer draws, the environment
+runs episodes, `Rollout` steps an environment carry and a recurrent policy
+together inside one `Rune.scan`, and both samplers produce playable levels.
+`./dev check` is green and the package's suite is 89 tests over 18 suites, from
+the closed-form contact table and central-difference corpus to a still of each
+level set compared byte for byte with a committed PNG. At the largest capacity a compiled step costs 0.74–0.91 ms
 and a compiled frame 0.84–0.89 ms — a frame is 0.93–1.20 of a step, inside the
 budget — and each compiles in well under a second, the solver's sweeps, the
 joint and contact slots and every stage of the renderer being `Rune.scan`s
@@ -19,11 +21,13 @@ rather than loops unrolled into the graph. Batched, it is the device that pays: 
 core, 64 worlds cost 177 µs a step-world and 774 µs with an image (5 533
 step-worlds/s, 1 222 images/s); on a Radeon AI PRO R9700 at 256 worlds, **64 µs
 and 85 µs — 15 500 step-worlds/s and 11 700 images/s**, which is the throughput
-`doc/plan.md` §3a budgets, met on the device and nowhere on the host.
-[`doc/differentiable.md`](doc/differentiable.md) is the hand-off for the
-differentiable path — what already differentiates, and the one thing that does
-not; [`doc/log.md`](doc/log.md) has the numbers;
-[`doc/plan.md`](doc/plan.md) the plan and the handoff;
+`doc/plan.md` §3a budgets, met on the device and nowhere on the host. A
+compiled 16-tangent SOFO sketch over a 50-step, 64-world RNN rollout runs in
+398 ms on the same card (124 µs/step-world, agreeing with the host to `6e-7`
+relative). [`doc/differentiable.md`](doc/differentiable.md) has the
+differentiable design, the smooth domain and the corpus numbers;
+[`doc/log.md`](doc/log.md) has the milestone log;
+[`doc/plan.md`](doc/plan.md) the plan;
 [`doc/notes/`](doc/notes) the reference's behaviour, file by file and formula by
 formula.
 
@@ -79,7 +83,7 @@ is not. So this package is libraries only:
 
 | Library | What it is | Depends on |
 | --- | --- | --- |
-| `kinetix` | capacities, parameters, state, collision, solver, step, level format, actions, observations, the pixel renderer, reward, environment, samplers, suites | `base`, `nx`, `rune`, `ppx_ptree` |
+| `kinetix` | capacities, parameters, state, collision, solver, step, differentiable rollout, level format, actions, observations, the pixel renderer, reward, environment, samplers, suites | `base`, `nx`, `rune`, `ppx_ptree` |
 | `kinetix_render` | PNG stills and the raylib window, plus the debug overlays a human wants and a policy must not see | `kinetix`, `raylib` (window only) |
 | `kinetix_eval` | episodes and suites as numbers, and the evaluation loop | `kinetix` |
 

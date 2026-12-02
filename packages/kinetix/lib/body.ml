@@ -161,7 +161,7 @@ let recompute_mass t ~density ~n_vertices =
      its share is 0/0: drop it with a [where] before it reaches a position. *)
   let real = Vec2.indicator n_vertices real_vertex in
   let sum = Nx.sum ~axes:[ 1 ] (Nx.mul t.vertices (Nx.unsqueeze ~axes:[ -1 ] real)) in
-  let com = Nx.div sum (Nx.unsqueeze ~axes:[ -1 ] n_vertices) in
+  let com = Nx.div sum (Nx.unsqueeze ~axes:[ -1 ] (Vec2.zero_to_one n_vertices)) in
   let com = Nx.where (Nx.unsqueeze ~axes:[ -1 ] is_polygon) com (Nx.zeros_like com) in
   (* The pre-existing inverse mass decides whether a body moves at all: a
      fixated one keeps its pose and its zero inverse. *)

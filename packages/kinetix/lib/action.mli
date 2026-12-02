@@ -96,6 +96,16 @@ val place : 'e Nx.Placement.t -> ('s, 'd) c -> ('s, 'e) c
 
 (** {1:mapping Mapping} *)
 
+(** [channels kind spec action] decodes [action] into its clamped
+    [[num_motor_bindings + num_thruster_bindings]] channel vector: motor
+    channels in [[-1; 1]] followed by thruster channels in [[0; 1]], before any
+    world binding is read.
+
+    For [`Continuous] it is linear inside those bounds, so passing it (or raw
+    [action]) to a squared regulariser gives isotropic curvature across all
+    policy channels, including channels a particular level leaves unbound. *)
+val channels : kind -> Spec.t -> (float, 's, 'd) Nx.t -> (float, 's, 'd) Nx.t
+
 (** [process kind spec state action] maps one action of [kind] — a tensor of
     the shape {!space} gives — onto the state's bindings. It is a pure tensor
     function of the action and the binding arrays, so it batches and
@@ -116,6 +126,12 @@ val place : 'e Nx.Placement.t -> ('s, 'd) c -> ('s, 'e) c
     The joint and thruster arrays are gathered through {!State.Binding}, so
     {!control.motor} already has one entry per joint. *)
 val process : kind -> Spec.t -> ('s, 'd) State.s -> (float, 's, 'd) Nx.t -> ('s, 'd) c
+
+(** [effort state control] is [[J + T]], the drives in [control] masked to the
+    joints and thrusters of [state] that are active, attached to mobile active
+    bodies, and under agent control (excluding fixed joints, unmotored joints
+    and {!State.Binding.motor_auto} slots). *)
+val effort : ('s, 'd) State.s -> ('s, 'd) c -> (float, 's, 'd) Nx.t
 
 (** [noop kind spec dt] is the action that does nothing, in [kind]'s encoding
     and at dtype [dt]: an all-zero box for {!Continuous}, the no-op category

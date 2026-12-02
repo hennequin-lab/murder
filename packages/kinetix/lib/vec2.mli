@@ -63,11 +63,25 @@ val rot_t : ('s, 'd) v -> ('s, 'd) v -> ('s, 'd) v
 (** [squared_norm v] is [v_x² + v_y²]. *)
 val squared_norm : ('s, 'd) v -> ('s, 'd) v
 
-(** [norm v] is [sqrt (squared_norm v)]. *)
+(** [hypot a b] is [sqrt (a² + b²)], broadcasting [a] and [b], and [0.] at
+    [(0, 0)] with zero derivative there so a zero-length offset or a pixel on a
+    disc's centre never divides by [sqrt 0] in forward or reverse mode. *)
+val hypot : ('s, 'd) v -> ('s, 'd) v -> ('s, 'd) v
+
+(** [norm v] is [sqrt (squared_norm v)], and [0.] with zero derivative at the
+    origin. *)
 val norm : ('s, 'd) v -> ('s, 'd) v
 
-(** [normalize v] is [v / zero_to_one (norm v)], the unit vector along [v] and
-    [(0, 0)] at the origin. *)
+(** [normalize_eps] is [1e-6], the floor that regularises {!normalize} inside
+    the ball [|v| < normalize_eps]: below it the denominator is held at
+    [normalize_eps] so a joint at rest has a bounded, linear derivative
+    [(1 / normalize_eps) I], and from [normalize_eps] on {!normalize} is exact
+    to the last bit. *)
+val normalize_eps : float
+
+(** [normalize v] is [v / max (norm v, normalize_eps)], the unit vector along
+    [v] for [|v| >= normalize_eps] and [v / normalize_eps] inside that ball
+    ([(0, 0)] at the origin). *)
 val normalize : ('s, 'd) v -> ('s, 'd) v
 
 (** [zero_to_one x] is [x] where it is not zero and [1] where it is.

@@ -132,24 +132,74 @@ let multi_discrete_channels ~dt ~mb ~tb action =
     ~axis:0
     [ Nx.slice [ Nx.R (0, mb) ] motor; Nx.slice [ Nx.R (mb, mb + tb) ] thruster ]
 
-let process kind spec (state : ('s, 'd) State.s) action =
-  let dt = Nx.dtype state.gravity in
+let channels kind spec action =
+  let dt = Nx.dtype action in
   let mb = spec.Spec.num_motor_bindings
   and tb = spec.Spec.num_thruster_bindings in
-  let channels =
+  let raw =
     match kind with
     | `Continuous -> action
     | `Discrete -> discrete_channels ~dt ~mb ~tb action
     | `Multi_discrete -> multi_discrete_channels ~dt ~mb ~tb action
   in
-  let motors = Nx.clamp ~min:(-1.) ~max:1. (Nx.slice [ Nx.R (0, mb) ] channels) in
-  let thrusters = Nx.clamp ~min:0. ~max:1. (Nx.slice [ Nx.R (mb, mb + tb) ] channels) in
+  let motors = Nx.clamp ~min:(-1.) ~max:1. (Nx.slice [ Nx.R (0, mb) ] raw) in
+  let thrusters = Nx.clamp ~min:0. ~max:1. (Nx.slice [ Nx.R (mb, mb + tb) ] raw) in
+  Nx.concatenate ~axis:0 [ motors; thrusters ]
+
+let process kind spec (state : ('s, 'd) State.s) action =
+  let mb = spec.Spec.num_motor_bindings
+  and tb = spec.Spec.num_thruster_bindings in
+  let decoded = channels kind spec action in
+  let motors = Nx.slice [ Nx.R (0, mb) ] decoded in
+  let thrusters = Nx.slice [ Nx.R (mb, mb + tb) ] decoded in
   let motor = Nx.take ~axis:0 (Nx.cast Nx.int64 state.binding.motor) motors in
   let thruster = Nx.take ~axis:0 (Nx.cast Nx.int64 state.binding.thruster) thrusters in
   let motor =
     Nx.where (Nx.not_equal_s state.binding.motor_auto 0.) (Nx.ones_like motor) motor
   in
   { motor; thruster }
+
+let effort (state : ('s, 'd) State.s) (control : ('s, 'd) c) =
+  let active_shapes =
+    Nx.concatenate ~axis:0 [ state.polygon.active; state.circle.active ]
+  in
+  let inverse_masses =
+    Nx.concatenate ~axis:0 [ state.polygon.inverse_mass; state.circle.inverse_mass ]
+  in
+  let motor =
+    let joint = state.joint in
+    if (Nx.shape joint.a_index).(0) = 0
+    then control.motor
+    else (
+      let im_a = Vec2.gather_rows joint.a_index inverse_masses
+      and im_b = Vec2.gather_rows joint.b_index inverse_masses
+      and act_a = Vec2.gather_rows joint.a_index active_shapes
+      and act_b = Vec2.gather_rows joint.b_index active_shapes in
+      let mobile = Vec2.indicator control.motor (Nx.not_equal_s (Nx.add im_a im_b) 0.) in
+      let mask =
+        Nx.mul
+          mobile
+          (Nx.mul
+             (Nx.mul joint.active (Nx.mul act_a act_b))
+             (Nx.mul
+                joint.motor_on
+                (Nx.mul
+                   (Nx.rsub_s 1. joint.is_fixed)
+                   (Nx.rsub_s 1. state.binding.motor_auto))))
+      in
+      Nx.mul control.motor mask)
+  in
+  let thruster =
+    let h = state.thruster in
+    if (Nx.shape h.object_index).(0) = 0
+    then control.thruster
+    else (
+      let im = Vec2.gather_rows h.object_index inverse_masses
+      and act = Vec2.gather_rows h.object_index active_shapes in
+      let mobile = Vec2.indicator control.thruster (Nx.not_equal_s im 0.) in
+      Nx.mul control.thruster (Nx.mul mobile (Nx.mul h.active act)))
+  in
+  Nx.concatenate ~axis:0 [ motor; thruster ]
 
 let noop kind spec dt =
   let mb = spec.Spec.num_motor_bindings

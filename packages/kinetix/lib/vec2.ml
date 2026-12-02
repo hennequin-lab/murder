@@ -36,11 +36,22 @@ let rot_t angle v =
 
 let zero_to_one x = Nx.where (Nx.equal_s x 0.) (Nx.ones_like x) x
 let squared_norm v = Nx.sum ~axes:[ -1 ] (Nx.square v)
-let norm v = Nx.sqrt (squared_norm v)
+
+(* Double-[where] around [sqrt]: the inner selection keeps the root's operand
+   away from zero so neither forward mode ([0 * inf]) nor reverse mode
+   ([0 / 0]) sees a singular derivative on a zero lane, while the outer
+   selection restores exact zero at the origin. *)
+let safe_sqrt s =
+  let pos = Nx.greater_s s 0. in
+  Nx.where pos (Nx.sqrt (Nx.where pos s (Nx.ones_like s))) (Nx.zeros_like s)
+
+let hypot a b = safe_sqrt (Nx.add (Nx.square a) (Nx.square b))
+let norm v = safe_sqrt (squared_norm v)
+let normalize_eps = 1e-6
 
 let normalize v =
-  let n = norm v in
-  Nx.div v (Nx.unsqueeze ~axes:[ -1 ] (zero_to_one n))
+  let denom = Nx.maximum_s (norm v) normalize_eps in
+  Nx.div v (Nx.unsqueeze ~axes:[ -1 ] denom)
 
 let clip ~lo ~hi x = Nx.clamp ~min:lo ~max:hi x
 let sign_of = Nx.sign

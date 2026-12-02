@@ -95,6 +95,9 @@ module Entity : sig
   [@@deriving ptree]
 
   type ('s, 'd) e = ((float, 's, 'd) Nx.t, 'd) t
+
+  (** [ptree ()] describes a {!t} to the transformations. *)
+  val ptree : unit -> (((float, 's, 'd) Nx.t, 'd) t, 'd) Nx.Ptree.t
 end
 
 type ('s, 'd) value =
@@ -110,6 +113,10 @@ type ('s, 'd) value =
 
 (** The type for an observation whose numbers are ['s] on the device ['d]. *)
 type ('s, 'd) v = ('s, 'd) value
+
+(** [ptree ()] describes any {!v} to [Rune.scan], [Rune.vmap] and [Rune.jit],
+    tagging the variant case before walking its arrays. *)
+val ptree : unit -> (('s, 'd) v, 'd) Nx.Ptree.t
 
 (** The shape of an observation, described rather than sampled from. A tree's
     shape is a list of [(name, shape)] because a backend that has to allocate
@@ -146,6 +153,20 @@ val shape : kind -> Spec.t -> shape
     A pixel observation costs one rasterisation ({!Pixel.render}); a symbolic
     one costs a handful of gathers. Neither reads the host. *)
 val get : kind -> Spec.t -> ('s, 'd) State.s -> ('s, 'd) v
+
+(** [flat spec t] is the [`Symbolic_flat] vector directly, without the
+    {!constructor-Tensor} wrapper, for policies inside a traced scan whose
+    encoding is fixed. *)
+val flat : Spec.t -> ('s, 'd) State.s -> (float, 's, 'd) Nx.t
+
+(** [padded spec t] is the [`Symbolic_flat_padded] matrix directly. *)
+val padded : Spec.t -> ('s, 'd) State.s -> (float, 's, 'd) Nx.t
+
+(** [entity spec t] is the [`Symbolic_entity] record directly. *)
+val entity : Spec.t -> ('s, 'd) State.s -> ('s, 'd) Entity.e
+
+(** [blind spec t] is the [`Blind] one-hot timestep vector directly. *)
+val blind : Spec.t -> ('s, 'd) State.s -> (float, 's, 'd) Nx.t
 
 (** [clip] is 10., the bound every symbolic feature is clipped to. It is
     exposed because a test that reproduces a feature wants to apply the same

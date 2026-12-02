@@ -137,7 +137,9 @@ let motors physics (t : ('s, 'd) State.s) (control : ('s, 'd) Action.c) =
         (Nx.logical_or (Nx.equal_s excess 0.) (Nx.equal_s joint.limited 0.))
         (Nx.ones_like excess)
         (Nx.maximum
-           (Nx.sub (Nx.ones_like excess) (Nx.abs (Nx.div excess limit)))
+           (Nx.sub
+              (Nx.ones_like excess)
+              (Nx.abs (Nx.div excess (Vec2.zero_to_one limit))))
            (Nx.zeros_like excess))
     in
     let away =

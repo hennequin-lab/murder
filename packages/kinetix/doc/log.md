@@ -430,3 +430,57 @@ the three libraries are public as `kinetix`, `kinetix.render` and `kinetix.eval`
 `dune.lock` was relocked — it is committed now, which the plan deferred until
 the package needed it. Relocking also moved the pinned opam-repository snapshot,
 which is the lock's business and not this package's.
+
+## M9 — the differentiable rollout
+
+`Vec2.normalize` (`v / max (norm v, 1e-6)`), `Vec2.norm` and `Vec2.hypot`
+(double-`where` around `sqrt`), `Collision.polygon_polygon`'s `atan2` on
+zero-length inactive faces, and zero-slot denominators in `Body.recompute_mass`
+and `Step.motors` were regularised or guarded so both forward mode (`Rune.jvp`,
+`Sofo.sketch`) and reverse mode (`Rune.value_and_grad`) are finite everywhere,
+including worlds at rest and inactive slots. The existing 78 tests — byte-exact
+golden stills, closed-form contact geometry and seeded random evaluations
+included — did not move.
+
+Writing `test_rollout.ml` caught a pre-existing bug in `Reward.counts` and
+`Observation.attention`: `Contact.Manifold.m` has shape `[num_pairs; slots]` for
+all three pair kinds (`slots = 1` on circle pairs), and only `Polygon_polygon`
+reduced axis `1`. On `Circle_polygon`, `[ncr] * [ncr; 1]` broadcast to
+`[ncr; ncr]`, so a circle touching the floor falsely triggered distant polygon
+goals and hazards, and `Observation.attention` raised in `Nx.scatter` under
+Raven `4b243d3`. Both now reduce axis `1` with `Nx.max ~axes:[ 1 ]` across all
+three pair kinds.
+
+`Kinetix.Rollout` adds the pure tensor-program episode step (`step`,
+`step_control`), open-loop sequence scan (`actions`) and closed-loop joint
+policy-environment scan (`scan`), with `window` scanned over `frame_skip`
+(cutting cold compile time from 12.2–17.8 s to 7.4–9.6 s on `s` at `T = 50`) and
+optional `~remat:true` and `~reset`. `Reward.goal_offset` (`[2]`) and
+`Action.channels` / `Action.effort` expose smooth per-step vectors for
+`Sofo.mse`.
+
+11 new tests (`test/test_vec2.ml`: 4, `test/test_rollout.ml`: 7; total 89 tests
+across 18 suites):
+
+- `Step.step` at rest on `s/h2_one_wheel_car` matches central finite differences
+  to `1e-6` across `dt`, `joint_stiffness`, `base_friction` and motor drive;
+- `Rollout.actions` and `Rollout.scan` match `Evaluate.episode` across all 10
+  levels of `s` at `float64` (`returns`, `length`, `solved`, `goal_distance`) to
+  `1e-6` (observed `<= 1.1e-15`);
+- `d(goal_distance)/d(gravity_y)`, `d(returns)/d(gravity_y)` and
+  `d(returns)/d(dense_reward_scale)` match their algebraic closed forms to
+  `1e-11`;
+- across all 10 levels of `s` (`bench/grad.exe -- --corpus`, `T = 20`, 10
+  sweeps), `|jvp - grad · u| <= 5.6e-17` and absolute central-difference error
+  is below `1e-8` on every level.
+
+Compiled `float32` throughput (`bench/grad.ml`, 16-unit RNN, `k = 16` SOFO
+tangents):
+
+- `s` (`T = 50`, 64 lanes): `grad` 998 ms (312 µs/step-world) on `gfx1201` vs
+  1 240 ms on host; `sofo` 398 ms (**124 µs/step-world**) on `gfx1201` vs
+  2 294 ms on host, agreeing to `1.10e-6` relative on `grad`, `4.90e-7` on `c`
+  and `6.13e-7` on `ggn`.
+- `l` (`T = 20`, 64 lanes): `grad` 1 559 ms (1 218 µs/step-world) on `gfx1201`
+  vs 1 910 ms on host; `sofo` 676 ms (**528 µs/step-world**) on `gfx1201` vs
+  4 060 ms on host.

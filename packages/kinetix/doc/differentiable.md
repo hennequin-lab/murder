@@ -1,233 +1,188 @@
 # The differentiable path
 
-**Status: wanted, not built.** This is the hand-off for making a Kinetix
-rollout differentiable so that SOFO can train RNN policies against it. It
-records what was measured on 2026-12-01 — which parts of the step already
-differentiate, where the first wall is and what causes it, and the work order
-that follows — so that the next session starts from evidence instead of
-re-deriving it.
+**Status: implemented in `kinetix`; SOFO policy training lives in a project
+repository.** This document records the singular sites that blocked
+differentiation, how each was fixed, the design of `Kinetix.Rollout` and the
+per-step loss signals for `Sofo`, the smooth domain of the engine's derivative,
+and the measured accuracy and throughput on CPU and `gfx1201`.
 
-Read this with [`plan.md`](plan.md) §M9, which is the milestone this note
-specifies, and §M8, which is why the step is a `Rune.scan` and not a graph of
-tens of thousands of nodes. That rewrite is what makes a gradient through a
-rollout thinkable at all.
+Read this with [`plan.md`](plan.md) §M9 and [`log.md`](log.md) §M9.
 
-## 0. Before anything: where the code is
+## 1. How SOFO couples to a Kinetix rollout
 
-As of 2026-12-01 the Kinetix work is **on branch `kinetix` (`5fd433e`), not on
-`main`**: it was merged into `main`, and a concurrent session in the same
-checkout reset `main` past it. `packages/kinetix/` therefore shows as untracked
-in `/home/hennequi/code/modern/murder`. Merge or rebase the branch first — do
-not work on `main` until it holds the package, and check `git log main --
-packages/kinetix` before believing anything else in this note.
+`packages/sofo` computes a sketch in **batched forward mode** (`Rune.vmap`
+around `Rune.jvp`, not reverse mode) and accumulates the sketched Gauss–Newton
+matrix `Θᵀ Jᵀ H J Θ` only from convex little losses marked with
+`Sofo.observe`, `Sofo.mse` or `Sofo.sse`. Differentiating a plain negated
+episode return gives the sketched gradient `c` and a zero `ggn`.
 
-The rest of this note describes the tree at `5fd433e`, where `./dev check` is
-green and `@packages/kinetix/runtest` is 78 tests.
+Training a recurrent policy with SOFO therefore wants:
 
-## 1. What is wanted
+1. **One joint `Rune.scan`** stepping `(env_carry, policy_carry)` together over
+   `horizon` steps, with `(params, state0, init_policy)` as explicit arguments
+   so an enclosing `Rune.vmap` batches the trials inside the loss (a `vmap`
+   *around* `Sofo.sketch` is unsupported; a `vmap` *inside* the loss is the
+   intended shape);
+2. **Smooth per-step predictions** on every step of that scan, marked with
+   `Sofo.mse`:
+   - `Rollout.Outcome.goal_offset` (`[2]`, mean `pos_agent - pos_goal` from
+     `Reward.goal_offset`): linear in positions, so `Sofo.mse ~target:0` gives
+     the full-rank `2 × 2` Hessian in `(x, y)` instead of the rank-1 projection
+     along the line of sight that differentiating the scalar `Reward.distance`
+     gives;
+   - `Action.channels` (`[MB + TB]`, clamped continuous drives) or
+     `Rollout.Outcome.effort` (`[J + T]`, active controllable actuator drives):
+     penalising `Action.channels` keeps unbound policy channels conditioned in
+     the sketched GGN;
+   - `Rollout.Outcome.alive` (`0-d`, `1.` on steps of the episode including its
+     terminal step, `0.` after termination), passed as `~w` (`Sofo.mse`
+     detaches `w` internally).
 
-SOFO (this repository's `packages/sofo`) estimates curvature from a loss, its
-gradient, and Gauss-Newton-vector products along random directions. Training an
-RNN policy against Kinetix therefore needs, per episode:
+The same `Rollout.scan` function differentiates in reverse mode
+(`Rune.value_and_grad`) with inert marks, and supports `~remat:true` on the
+environment step when reverse mode runs over long horizons.
 
-1. a **loss** that is a function of the rollout — the return the policy earned;
-2. `Rune.grad` of that loss with respect to the **policy's** parameters, and
-   through them with respect to the environment's transition, because the
-   policy's action at step `t` changes the state at step `t + 1`;
-3. a **GGN-vector product**, which is a `jvp` of the gradient
-   (`Rune.jvp' (Rune.grad' g)`) — the same shape `doc/02-derivatives.md` of the
-   Rune manual demonstrates.
+## 2. Singularities found and fixed
 
-So the environment's *transition* has to be differentiable, and that is a change
-of scope: [`plan.md`](plan.md) §8 recorded "no gradients" on 2026-12-01 and this
-note reverses it. The reference does not do this — `KinetixEnv.step` wraps the
-observation and the whole `EnvState` in `jax.lax.stop_gradient`, and
-`jax.value_and_grad` appears only in PPO/SFL/BC losses — so there is no prior
-art to port, only prior art to *read*.
+Auditing `packages/kinetix/lib/` against Rune's elementwise forward and
+transpose rules (`Scalar.unary_tangent`, `Scalar.binary_tangent`,
+`Scalar.transpose`) exposed six singular sites — several of which survive
+forward mode under `Nx.where` and still poison reverse mode because transposing
+`t * (0.5 / 0)` or `t * (0 / 0)` multiplies a zero cotangent by `Inf` or `NaN`:
 
-## 2. What already works, measured
+1. **`Vec2.normalize` at zero (`lib/vec2.ml`).** A world at rest has zero
+   relative velocity across every joint on its first solver sweep, and `~1e-16`
+   rounding dust on later sweeps. Regularised as
+   `v / max (norm v, Vec2.normalize_eps)` with `normalize_eps = 1e-6`: exact to
+   the last bit for `|v| >= 1e-6` (every active edge normal and shape offset)
+   and linear with Jacobian `(1 / 1e-6) I` inside `|v| < 1e-6`.
+2. **`Vec2.norm` and `Vec2.hypot` at zero (`lib/vec2.ml`).** Wrapped in a
+   double-`where` around `Nx.sqrt` (`where pos (sqrt (where pos s 1.)) 0.`):
+   the inner select keeps `sqrt`'s operand positive on inactive and coincident
+   lanes in both forward and reverse mode, while the outer select preserves
+   exact `0.` at the origin (which `Pixel.convex_coverage`'s `length > 0.` gate
+   relies on).
+3. **`Collision.polygon_polygon`'s `atan2` on inactive pairs
+   (`lib/collision.ml`).** Inactive polygon slots have `ref0 = ref1 = (0, 0)`,
+   where `atan2 0 0` is `0` with derivative `0 / 0 = NaN` in reverse mode.
+   Sending `(0, 0)` to `(0, 1)` preserves the zero angle and makes both forward
+   and reverse derivatives finite.
+4. **Contact friction `mu` (`lib/solver.ml`) and pixel disc distance
+   (`lib/pixel.ml`).** Replaced raw `Nx.sqrt (a² + b²)` with `Vec2.hypot a b`,
+   removing `sqrt 0` on inactive/frictionless pairs (`d/d(base_friction)`) and
+   on circles or joints whose centre lands on an integer pixel coordinate.
+5. **Zero-slot denominators in `Body.recompute_mass` (`lib/body.ml`) and
+   `Step.motors` (`lib/step.ml`).** Guarded `n_vertices` (zero on circle slots)
+   and `motor_joint_limit` with `Vec2.zero_to_one`.
+6. **Manifold slot-axis broadcast bug (`lib/reward.ml`,
+   `lib/observation.ml`).** Every `Contact.Manifold.m` has shape
+   `[num_pairs; slots]` (`slots = 1` for `Circle_polygon` and `Circle_circle`).
+   `Reward.counts` and `Observation.attention` reduced axis `1` only on
+   `Polygon_polygon` and left `[ncr; 1]` on circle pairs, which outer-producted
+   against `[ncr]` role masks in `Reward` (causing any circle-floor contact to
+   falsely trigger distant polygon goals/hazards) and raised in `Observation`'s
+   `Nx.scatter`. Both now reduce axis `1` uniformly across all three pair kinds.
 
-The probe: an `s` level read at float64, `Step.step` differentiated with
-`Rune.grad (Params.ptree ())`. Everything below ran **without raising**, on the
-current code, with no changes:
+## 3. Domain of the derivative
 
-| what was differentiated | result |
-| --- | --- |
-| `Step.step` with `~iterations:0 ~warm_start:false` (gravity, manifolds, motors, thrusters, advance) | finite |
-| `Solver.joints`, `Solver.contacts`, `Solver.iterate` each on their own | finite |
-| `Step.step` with the solver at 1 and at 10 sweeps | **NaN** (see §3) |
-| a 10-step `Rune.scan` rollout, gradient w.r.t. `Params` | ran, 0.60 s, NaN |
-| a 50-step rollout, same | ran, 2.59 s, NaN |
+`Rollout` uses the exact `Step.step` physics — there is no second physics path.
+Consequently:
 
-Three findings worth keeping:
+- **Smooth region:** fixed active contact set, distinct shape centres, joint
+  angles away from hard limits, motor drives away from exact `0.` (Jax2D's
+  `action <> 0.` freewheel gate) and continuous actions inside `(-1, 1)` /
+  `(0, 1)`.
+- **Zero / piecewise-constant boundaries:** contact activation (`active`), SAT
+  separating-axis argmax, reference/incident face selection, the second polygon
+  manifold gate, Coulomb friction clamping, joint-limit clamping, and episode
+  termination (`done_`, `alive`). Across a perturbation `±h` that flips one of
+  these discrete choices, the exact derivative is the subgradient of the smooth
+  branch on one side, not the secant across the jump.
 
-- **The scan rewrite of M8 did not cost differentiability.** `Rune` has
-  forward-mode rules for the indexed primitives the solver and the collision
-  module lean on — `take` (`Gather`), `scatter` (`Scatter`), `where`, the
-  extremum reduction — and reverse mode follows from them. The M8 work replaced
-  every static `Nx.get [I j]` with a data-indexed gather; that is *better* for
-  this purpose, not worse, because a gather differentiates where an index does
-  not.
-- **The dtype matters and is already available.** `Level_io.read Nx.float64`,
-  `State.cast`, `Params.cast` and `Action.cast` mean the whole world can be
-  differentiated in float64 while the training path stays float32.
-- **Eager reverse mode is affordable for a first prototype.** 50 steps of the
-  full step plus collision in 2.6 s, unoptimised, on a host. Getting that under
-  jit (see §4.6) is a separate question.
+## 4. `Rollout` structure
 
-`Step.t`'s `program` is a `Rune.jit`, so **`Step.run` is not differentiable and
-must not be used on this path**. `Step.step` is the differentiable one; the two
-agree to `1e-5` (`test/test_compiled.ml`), which is what lets a prototype be
-developed eagerly and then moved under a jit.
+`Kinetix.Rollout` provides:
 
-## 3. The one hard blocker, and its cause
+- `Carry.t` (`state`, `alive`, `returns`, `length`, `solved`, `goal_distance`)
+  and `Outcome.t` (`reward`, `done_`, `alive`, `solved`, `distance`,
+  `goal_offset`, `effort`), both `[@@deriving ptree]`;
+- `step` / `step_control`: one differentiable environment step over `Step.step`,
+  with `window` expressed as a `Rune.scan` of length `frame_skip` (so
+  `Step.step` is traced and differentiated once per step rather than
+  `frame_skip` times), absorbing on `done_` by default or auto-resetting when
+  `~reset:fresh` is given;
+- `actions`: open-loop `Rune.scan` over `[horizon; ...]` actions, agreeing with
+  `Kinetix_eval.Evaluate.episode` across all 10 levels of `s` at `float64` to
+  `1e-15`;
+- `scan`: closed-loop joint `Rune.scan` stepping `(Carry.c, 'c)` with a user
+  policy `state -> 'c -> 'c * action` and per-step output map
+  `Outcome.o -> action -> 'y`, with optional `~remat:true` around the
+  environment transition.
 
-`Vec2.normalize` has a **NaN derivative at exactly zero**, and a world at rest
-is full of exact zeros:
+`Observation` additionally exposes `Observation.ptree ()`, `Entity.ptree ()`,
+and the direct encoders `flat`, `padded`, `entity` and `blind`.
 
-```
-d(normalize)/dv at v = 0       : [-nan; -nan]
-d(normalize)/dv at |v| = 1e-8  : [0; +1e+08]
-d(normalize)/dv at |v| = 1     : [0; +1]
-```
+## 5. Corpus central-difference accuracy
 
-The forward pass is fine — `zero_to_one` maps a zero length to one, so a
-zero-length vector normalises to zero — but the *derivative* of that quotient
-does not exist and `Rune` returns NaN rather than a subgradient. A joint whose
-attachment points move together has exactly-zero relative velocity, so
-`solve_joint`'s `direction` is a normalise-at-zero on the first sweep of every
-episode: the NaN enters there and then poisons every parameter's gradient,
-because a masked branch's cotangent is `0 × NaN = NaN`.
+`dune exec packages/kinetix/bench/grad.exe -- --corpus` (`float64`, `horizon =
+20`, `10` solver sweeps, `frame_skip = 2`, central-difference step `h = 1e-6`
+along a unit random RNN parameter direction `u`):
 
-The sites: `lib/solver.ml`, `solve_joint`'s `let direction = Vec2.normalize
-relative`; `lib/collision.ml`, `circle_circle`'s `Vec2.normalize offset` and
-`circle_polygon`'s `Vec2.normalize (...)`. Note that the *first* two are
-harmless in the common case (two distinct centres) and the joint one is the one
-that fires, but a probe that only fixes the joint is not a fix.
+| level | `jvp` | central diff | abs err | rel err | `\|jvp - grad·u\|` | contacts |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `s/h0_weak_thrust` | `-6.232145e-02` | `-6.232145e-02` | `4.28e-10` | `6.87e-09` | `6.94e-18` | fixed |
+| `s/h1_thrust_over_ball` | `+7.516336e-03` | `+7.516336e-03` | `8.22e-10` | `1.09e-07` | `3.04e-17` | fixed |
+| `s/h2_one_wheel_car` | `-2.592528e-04` | `-2.592495e-04` | `3.32e-09` | `1.28e-05` | `3.31e-18` | fixed |
+| `s/h3_point_the_thruster` | `-7.261290e-06` | `-7.261136e-06` | `1.53e-10` | `2.11e-05` | `2.13e-19` | fixed |
+| `s/h4_thrust_aim` | `-3.202509e-03` | `-3.202508e-03` | `6.17e-10` | `1.93e-07` | `8.67e-19` | fixed |
+| `s/h5_rotate_fall` | `+1.615197e-06` | `+1.605827e-06` | `9.37e-09` | `5.80e-03` | `2.50e-17` | fixed |
+| `s/h6_unicycle_right` | `+3.620521e-03` | `+3.620523e-03` | `2.27e-09` | `6.27e-07` | `4.34e-18` | fixed |
+| `s/h7_unicycle_left` | `-2.803144e-03` | `-2.803140e-03` | `3.09e-09` | `1.10e-06` | `1.73e-18` | fixed |
+| `s/h8_unicycle_balance` | `+5.559019e-03` | `+5.559020e-03` | `9.08e-10` | `1.63e-07` | `1.73e-18` | fixed |
+| `s/h9_explode_then_thrust_over` | `-7.163649e-02` | `-7.163649e-02` | `1.43e-09` | `2.00e-08` | `5.55e-17` | fixed |
 
-The cure is a regularisation with a **stated epsilon**, not a mask: a mask
-(`where (n = 0) 0 (v / n)`) still multiplies an infinite derivative by zero.
-The two candidates are `v / sqrt (|v|² + ε²)` and `v / max (|v|, ε)`, and both
-change the forward numbers in the third decimal of `ε` — so the choice is a
-stated accuracy, and it belongs in `Vec2`'s doc comment next to the function,
-not in a call site. **Do not** try the fix and stop when the NaN disappears:
-check the finite difference in §5.1, because a regularised normalise that is
-still too sharp (ε = 1e-18 gives a derivative of 1e9) turns NaN into a
-plausible-looking wrong number, which is worse.
+Forward mode (`Rune.jvp`) and reverse mode (`Rune.value_and_grad`) agree to
+`2.1e-19`–`5.6e-17` on all 10 levels, and absolute finite-difference error is
+below `1e-8` on every level (`s/h5_rotate_fall`'s `5.8e-3` relative error is
+`9.37e-9` absolute on a `~15` primal loss whose goal bodies have not yet been
+struck by step 20, so only the `1e-2` control penalty varies).
 
-## 4. The rest of the risk list, in the order it will bite
+Closed-form checks (`test/test_rollout.ml`) verify `d(goal_distance)/d(g_y)`
+and `d(returns)/d(g_y)` against `dt² m(m+1)/2` and
+`d(returns)/d(dense_reward_scale)` against `d_first - d_last` to `1e-11`.
 
-1. **Contact events have no gradient.** The `active` flag, the SAT axis choice
-   (`argmax`/`max` over separations), the reference-face and incident-face
-   choice (`argsort`), the polygon pair's second manifold, and the friction
-   clamp are all piecewise constant. Their gradients are zero or frozen, which
-   is the usual subgradient of a projection and is exactly what the reference's
-   `stop_gradient` buys it. **This matters more for SOFO than for a first-order
-   method**: the GGN is a curvature estimate, and a step in which the active set
-   changes makes it wrong rather than merely noisy. State the domain (smooth
-   stretches within a fixed contact set), or smooth the contacts, or accept a
-   bias — but decide, and write the decision down.
-2. **`sqrt` at zero elsewhere.** `Vec2.norm` is `sqrt` of a sum of squares: a
-   dead circle's `radius` is zero, a polygon's unused vertex slots give
-   zero-length edges, and `Collision` norms both. Forward is fine (masked);
-   the derivative is `1/(2·0)`. Audit every `Nx.sqrt` and `Vec2.norm` for a
-   possibly-zero argument before chasing individual NaN reports.
-3. **`Nx.abs` and `Nx.sign`** in the joint-limit row (`Vec2.sign_of`,
-   `Vec2.indicator`) — zero derivative, fine, but it means a joint sitting
-   exactly on its limit has a dead gradient. Same class as §4.1.
-4. **`Nx.cast` of a comparison** (the `indicator` idiom, used everywhere as the
-   0/1 flag mask) — differentiating a boolean gives zero. That is the masking
-   *working*: the impulse flows, the mask does not. Expect it; do not "fix" it.
-5. **Memory and compile.** Reverse mode over `T` steps keeps the forward values
-   live unless checkpointed. `Rune.remat` exists and `mjc`'s `horizon_remat` is
-   the precedent in this repository; `Rune.scan`'s backward pass is a loop (its
-   cotangents are stacked per row), which is what keeps the graph a loop.
-   Measure before optimising, but plan for `remat` at T in the hundreds.
-6. **`Rune.jit` around `Rune.grad`, and around `vmap`.** The composition that
-   must work is `Rune.jit (Rune.grad (fun params -> loss (vmap rollout)))` — and
-   it is exactly where `bench/device.ml` records a typing trap: a jitted lambda
-   that *closes over* a device-typed value generalises its device before the
-   call site can pin it, so the parameters must be **arguments** of the jitted
-   function, not captures. `Step.t` already has that shape; a `Rollout` should
-   too. For SOFO, per-example gradients are usually what the sketch wants, i.e.
-   `vmap (grad f)` rather than `grad (vmap f)`; both should be measured.
-7. **The episode loop is host code.** `Env.window` steps `frame_skip` substeps,
-   takes the reward of the *first terminating substep* and not the sum, and
-   auto-resets. A differentiable rollout cannot be that loop: it must be one
-   `Rune.scan` with the done/auto-reset logic as 0/1 masks (`Reward.solved`,
-   `Reward.founded` and `Result.done_` are already floats, which is what makes
-   this expressible). Reproducing the reference's episode semantics inside a
-   scan is a design task, not a transcription — and it is the piece most likely
-   to quietly disagree with `Evaluate.episode`.
-8. **The pixel path is not in the first cut.** `Pixel.render` is differentiable
-   in principle (`lerp`, `clamp`, `sqrt`, `min`, gathers through the colour
-   tables), and `d(image)/d(gravity)` was the acceptance M8 once asked for. But
-   an RNN policy on 125 × 125 pixels with SOFO is three hard things at once.
-   Start on the symbolic observations (`Observation`'s entity/vector encodings),
-   keep the renderer out of the graph, and revisit only once the vector path
-   trains.
+## 6. Compiled CPU and GPU performance
 
-## 5. Work order, each stage with a gate
+`packages/kinetix/bench/grad.ml`, `float32`, 16-unit RNN policy, `k = 16` SOFO
+tangent directions (`Sofo.Optim.sketch_jit` with Newton–Schulz whitening), 10
+solver sweeps, `frame_skip = 2`:
 
-1. **Regularise the norms** (`Vec2.normalize`, and audit the `sqrt`s of §4.2)
-   with a stated epsilon in the doc comment. *Gate*: the 78 existing tests
-   unchanged (the regularisation must be smaller than their tolerances), a new
-   unit test that `Rune.jvp` of `normalize` is finite at zero, and — the one
-   that matters — `Step.step`'s gradient finite on `s/h2_one_wheel_car` at rest
-   and agreeing with a central difference to a stated tolerance.
-2. **`Rollout`**: one module that is `(params, state0, actions) -> returns` as a
-   single `Rune.scan`, with §4.7's semantics as masks, no host branches, no
-   `Step.run`. *Gate*: its return equals `Evaluate.episode`'s on ~10 levels of
-   `s`, float64, to `1e-6` — the same kind of agreement test `test_compiled.ml`
-   uses for the compiled step.
-3. **Gradients of the return through the policy.** An RNN policy (Kaun or plain
-   Nx) whose action is a function of the observation and its carry, inside the
-   rollout, differentiated w.r.t. the policy's parameters. *Gate*: a central
-   difference table on a corpus of levels, with the relative error **stated per
-   level** and the levels where a contact event fires marked as such rather than
-   averaged away.
-4. **`jit` and `vmap`.** `Rune.jit (Rune.grad ...)` for one rollout, then
-   `Rune.jit (Rune.vmap (Rune.grad ...))` for a batch, with the parameters as
-   arguments (§4.6). *Gate*: compile time and peak memory at `T = 50, B = 8`,
-   quoted as ranges, plus agreement with the eager gradient to `1e-6`.
-5. **SOFO.** Per-example gradients and the GGN-vector product on a toy RNN.
-   *Gate*: SOFO trains a one-layer RNN to `solve_rate = 1` on a single `s` level
-   — a number `Metrics` already reports, so the prototype is measured with the
-   package's own metric.
-6. **Device.** `jit (grad (vmap ...))` on `gfx1201` (§`plan.md` §8's table says
-   what the card does for a plain step). *Gate*: the gradient of a 50-step,
-   64-lane rollout on the card, and agreement with the host to float32
-   precision. Note that the card is launch-bound at one lane and only pays at
-   ≳ 64, so a per-lane comparison at 1 is not informative.
+### `s` (`s/h2_one_wheel_car`, `horizon = 50`)
 
-## 6. Acceptance, stated as numbers
+| device | lanes | `grad` cold compile | `grad` replay | `grad` / step-world | `sofo` (`k=16`) cold compile | `sofo` replay | `sofo` / step-world |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| cpu | 1 | 14.9 s | 137 ms | 2 740 µs | 7.4 s | 77 ms | 1 537 µs |
+| cpu | 8 | 16.2 s | 236 ms | 589 µs | 9.0 s | 438 ms | 1 095 µs |
+| cpu | 64 | 17.5 s | 1 240 ms | 387 µs | 11.2 s | 2 294 ms | 717 µs |
+| `gfx1201` | 1 | 17.6 s | 590 ms | 11 809 µs | 8.2 s | 361 ms | 7 226 µs |
+| `gfx1201` | 8 | 18.9 s | 642 ms | 1 604 µs | 9.2 s | 410 ms | 1 026 µs |
+| `gfx1201` | 64 | 19.6 s | **998 ms** | **312 µs** | 9.6 s | **398 ms** | **124 µs** |
 
-Adapted from what M8 once asked for, because they are still the right tests:
+(With a warm kernel cache, compile is 2.4–3.5 s for `grad` and 0.8–3.1 s for
+`sofo`.)
 
-- `d(return)/d(dense_reward_scale)` against a central difference, on a smooth
-  world;
-- `d(return)/d(gravity)` on a falling body against the closed form
-  (`T·dt²·…`), which needs no finite difference at all;
-- if the pixel path ever lands, `d(pixel)/d(gravity)` on a smooth world to
-  `1e-4`, and `d(pixel)/d(role colour)` equal to the covered-pixel mask — the
-  second tests the compositing order rather than the calculus;
-- and, throughout, **accuracy stated on a corpus, not on the world that looks
-  smoothest**. A single world's gradient will look exact and a contact-rich one
-  will not; the note that reports the first and not the second is the failure
-  mode this whole document exists to prevent.
+At 64 lanes and 50 steps, host and `gfx1201` agree to `1.10e-6` relative over
+all 2 614 RNN gradient entries, `4.90e-7` relative on `sofo`'s `c` (`k = 16`),
+and `6.13e-7` relative on the `16 × 16` `ggn`.
 
-## 7. Do not
+### `l` (`l/h2_car_ramp`, `horizon = 20`)
 
-- Do not put `Step.run` (the compiled step) in the differentiable path: it is a
-  `Rune.jit`, and a jitted program is not a traced one.
-- Do not mask a NaN derivative with `where`; `0 × NaN` is still NaN. Fix the
-  argument domain instead.
-- Do not introduce a second physics path for training. The Euler step, the
-  sequential sweeps, the batched Jacobi inside them and the friction clamp are
-  behaviour; a "differentiable but slightly different" engine would make a
-  policy that trains on a world the package does not ship.
-- Do not claim differentiability of the *level construction*, the samplers or
-  the renderer's glyph set without the same evidence; they are host code.
-- Do not measure a gradient's cost without `Rune.reset_jit_stats`/timing around
-  a *compiled* program; the eager numbers above are a prototype's, not a
-  training loop's.
+| device | lanes | `grad` cold compile | `grad` replay | `grad` / step-world | `sofo` (`k=16`) cold compile | `sofo` replay | `sofo` / step-world |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| cpu | 64 | 21.1 s | 1 910 ms | 1 492 µs | 14.7 s | 4 060 ms | 3 172 µs |
+| `gfx1201` | 64 | 23.6 s | **1 559 ms** | **1 218 µs** | 11.9 s | **676 ms** | **528 µs** |
+
+On the GPU at 64 worlds, a 16-tangent forward-mode SOFO sketch (`64 × 16 = 1 024`
+concurrent world-tangent lanes) is **2.3–2.5× faster** than a single
+reverse-mode gradient pass on the same batch, because forward mode avoids
+reverse-scan cotangent storage and scatters.

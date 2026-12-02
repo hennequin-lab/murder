@@ -4,9 +4,18 @@
  (libraries kinetix base windtrap nx))
 
 (tests
- (names test_compiled)
- (modules test_compiled)
+ (names test_compiled test_vec2)
+ (modules test_compiled test_vec2)
  (libraries kinetix base windtrap nx rune))
+
+(tests
+ (names test_rollout)
+ (modules test_rollout)
+ (deps
+  (source_tree ../data))
+ (libraries kinetix kinetix.eval base windtrap nx rune)
+ (preprocess
+  (pps ppx_ptree)))
 
 (tests
  (names test_sample)

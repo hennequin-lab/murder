@@ -48,6 +48,15 @@ module Entity = struct
   [@@deriving ptree]
 
   type ('s, 'd) e = ((float, 's, 'd) Nx.t, 'd) t
+  type ('a, 'd) desc = ('a, 'd) t
+
+  module Desc = struct
+    type ('a, 'd) t = ('a, 'd) desc
+
+    let walk = walk
+  end
+
+  let ptree () = Nx.Ptree.instantiate (module Desc)
 end
 
 type ('s, 'd) value =
@@ -59,6 +68,23 @@ type ('s, 'd) value =
   | Entity of ('s, 'd) Entity.e
 
 type ('s, 'd) v = ('s, 'd) value
+
+let ptree () =
+  let entity_ptree = Entity.ptree () in
+  Nx.Ptree.v (fun c v ->
+    let open Nx.Ptree.Walk in
+    match v with
+    | Tensor x ->
+      case c "Tensor";
+      Tensor (tensor c x)
+    | Pixels { image; global_info } ->
+      case c "Pixels";
+      let image = field c "image" tensor image in
+      let global_info = field c "global_info" tensor global_info in
+      Pixels { image; global_info }
+    | Entity e ->
+      case c "Entity";
+      Entity (structure entity_ptree c e))
 
 type shape =
   | Tensor of int array
@@ -511,42 +537,29 @@ let attention : type s d. Spec.t -> (s, d) State.s -> (float, s, d) Nx.t =
   in
   let touching =
     let pairing = Pairing.create spec in
-    let pair kind (active_of : _ -> _) manifold total =
+    let pair kind (manifold : (s, d) Contact.Manifold.m) total =
       let pairs = Pairing.shape_indices pairing kind in
       let rows = Array.length pairs in
-      Nx.add
-        total
-        (pair_matrix
-           ~like
-           ~n
-           ~rows
-           ~ia:(index_column ~like pairs fst)
-           ~ib:(index_column ~like pairs snd)
-           ~flag:(active_of manifold))
+      if rows = 0
+      then total
+      else
+        Nx.add
+          total
+          (pair_matrix
+             ~like
+             ~n
+             ~rows
+             ~ia:(index_column ~like pairs fst)
+             ~ib:(index_column ~like pairs snd)
+             ~flag:(Nx.max ~axes:[ 1 ] manifold.active))
     in
-    (* A polygon pair carries two manifolds and touches when either is active,
-       so the pair counts once. *)
+    (* Every manifold carries a slot axis ([2] for polygon pairs, [1] for
+       circle pairs), so [max ~axes:[ 1 ]] gives one [0/1] flag per pair. *)
     let total =
-      pair
-        `Polygon_polygon
-        (fun (m : (s, d) Contact.Manifold.m) -> Nx.max ~axes:[ 1 ] m.active)
-        t.State.contact.polygon_polygon
-        (Vec2.zeros ~like [| n; n |])
+      pair `Polygon_polygon t.State.contact.polygon_polygon (Vec2.zeros ~like [| n; n |])
     in
-    let total =
-      pair
-        `Circle_polygon
-        (fun m -> m.Contact.Manifold.active)
-        t.State.contact.circle_polygon
-        total
-    in
-    let total =
-      pair
-        `Circle_circle
-        (fun m -> m.Contact.Manifold.active)
-        t.State.contact.circle_circle
-        total
-    in
+    let total = pair `Circle_polygon t.State.contact.circle_polygon total in
+    let total = pair `Circle_circle t.State.contact.circle_circle total in
     keep (Nx.greater_s total 0.5)
   in
   Nx.cast

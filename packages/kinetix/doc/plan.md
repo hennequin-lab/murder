@@ -1,15 +1,16 @@
 # kinetix — execution plan and handoff
 
-Status: **M1–M8 are implemented and green.** M8's scans landed (§M8), the
+Status: **M1–M9 are implemented and green.** M8's scans landed (§M8), the
 compiled step costs 0.74–0.91 ms at `l` and compiles in 0.27 s (was 43–46 s), the
 compiled renderer 0.84–0.89 ms, and the ratio gate §3a states is met at 0.93–1.20
-against 1.5. Two items of M8's work order are deliberately not done and §M8 says
-why: `Step.replay` as a scan has no shape-preserving leaf map to unstack its
-result, and `Env.window` does not need one at `frame_skip = 2`.
+against 1.5. M9's differentiable rollout (`Rollout`, `Vec2` regularisation,
+per-step `goal_offset` and `effort`/`channels` signals, `vmap`/`jit`/`remat`,
+and CPU/GPU SOFO sketch benchmarks) is in place (§M9,
+[`doc/differentiable.md`](doc/differentiable.md)).
 
 Every public value has an implementation — no `Todo.stub` remains in the
-package — `./dev check` is clean, and `@packages/kinetix/runtest` is 78 tests
-over 16 suites. The two acceptance tables that were missing (M2's contact
+package — `./dev check` is clean, and `@packages/kinetix/runtest` is 89 tests
+over 18 suites. The two acceptance tables that were missing (M2's contact
 geometry and M5's stills) are now tests, and the raylib window and the munin
 entry point have their entry points.
 
@@ -28,13 +29,11 @@ next pass: the `env_params` float32 round trip, the host-side sampler, the entit
 observation's missing per-node gravity, the render/step ratio the compiled path
 exposed (now closed), and the renderer's separability.
 
-**A differentiable path is now wanted** — for SOFO-based training of RNN
-policies — which reverses §8's answer on gradients. It is not built. §M9 is the
-milestone and [`doc/differentiable.md`](doc/differentiable.md) is its hand-off:
-what already differentiates, the one hard blocker (a NaN derivative in
-`Vec2.normalize` at zero, which every world at rest hits on its first sweep),
-the risk list, and the work order with a gate per stage. **Read that note before
-touching the solver**, and read §8's row on gradients for what it reverses.
+**The differentiable path is implemented** — for SOFO-based training of RNN
+policies in a project repository — reversing §8's original answer on gradients.
+§M9 and [`doc/differentiable.md`](doc/differentiable.md) record the singular
+sites fixed, `Rollout`'s joint policy-environment scan, the per-step loss
+signals, the corpus central-difference table and the `gfx1201` numbers.
 
 This file is the plan *and* the handoff note. A cold session should need nothing
 else.
@@ -123,26 +122,27 @@ step, produced on the device, feeding both the observation and — through
 | Module | Owns | Implementation state |
 | --- | --- | --- |
 | `Spec` | capacities, presets, derived counts, validation | **done** |
-| `Params` | the numbers a step reads, as a `ptree` | **done** (defaults, cast, place, validate, pp) |
+| `Params` | the numbers a step reads, as a `ptree` | **done** |
 | `Palette` | role and binding colours, one source of truth | **done** |
 | `Pairing` | candidate pairs and batch counts | **done** |
-| `Body`, `Joint`, `Thruster`, `Contact` | the per-kind arrays and their shapes | records and `create` done; the helpers that read them are stubs |
-| `State` | the world at one instant, plus the task layer | record, `create`, `cast`, `place` done |
-| `Collision` | manifolds for the three pair types | stubs |
-| `Solver` | warm start, joint and contact sweeps, iteration | stubs |
-| `Step` | one step, compiled step, replay | config and shape key done; step stubs |
-| `Action` | the three encodings and their mapping to `control` | kinds and spaces done |
-| `Observation` | the five encodings | kinds and `Entity` record done |
-| `Pixel` | **the renderer**: the tensor rasteriser, its camera, its cost model | camera and `cost` done |
-| `Reward` | sparse, distance, dense | record only |
-| `Env` | the episode loop, auto-reset, reset functions | record and `Reset` done |
-| `Level` | a world plus its parameters, and the builders | record and `create` done |
-| `Level_io` | the reference's JSON encoding | stubs |
-| `Sample` | the `kinetic` and `locomotion` distributions | config done |
-| `Suite` | the level sets and their names | **done** (names and capacities) |
+| `Body`, `Joint`, `Thruster`, `Contact` | the per-kind arrays, mass derivation and `ptree`s | **done** |
+| `State` | the world at one instant, plus the task layer | **done** |
+| `Collision` | manifolds for the three pair types | **done** |
+| `Solver` | warm start, scanned joint and contact sweeps, iteration | **done** |
+| `Step` | one step (`step`), compiled step (`run`), replay | **done** |
+| `Rollout` | differentiable episode step, action scan, and joint policy-env scan | **done** |
+| `Action` | the three encodings, `channels`, `process` and `effort` | **done** |
+| `Observation` | the five encodings, direct encoders and `ptree`s | **done** |
+| `Pixel` | **the renderer**: the tensor rasteriser, its camera, its cost model | **done** |
+| `Reward` | sparse, distance, `goal_offset`, dense | **done** |
+| `Env` | the compiled episode loop, auto-reset, reset functions | **done** |
+| `Level` | a world plus its parameters, and the builders | **done** |
+| `Level_io` | the reference's JSON encoding | **done** |
+| `Sample` | the `kinetic` and `locomotion` distributions | **done** |
+| `Suite` | the level sets and their names | **done** |
 | `kinetix_render.Png` | a dependency-free PNG encoder (stored-deflate, no interlacing) | **done** |
-| `kinetix_render.Overlay`, `Window` | debug marks, and a raylib window that blits the raster and draws them | overlay shape done; both stub |
-| `kinetix_eval.Metrics`, `Evaluate` | episodes as numbers, the evaluation loop | `Metrics` **done** |
+| `kinetix_render.Overlay`, `Window` | debug marks, and a raylib window that blits the raster and draws them | **done** |
+| `kinetix_eval.Metrics`, `Evaluate` | episodes as numbers, the evaluation loop | **done** |
 
 Four structural decisions run through every file. They are ADRs 1–4 and they
 are not up for renegotiation in a milestone.
@@ -624,49 +624,29 @@ the block solver's shape was `Solver.block : linear:[`Cholesky | `Batched] ->
 ...` over the same row data, and the corpus statement of accuracy the block
 solver needed is in this plan's history.
 
-### M9 — a differentiable rollout (M/L, not started)
+### M9 — a differentiable rollout (done)
 
-**Goal.** `Rune.grad` of a policy's return through a whole episode, and a GGN
-vector product on top of it, so that SOFO can train an RNN policy against a
-Kinetix world. Not a differentiable *renderer* and not a differentiable level
-builder: the transition and the episode loop.
+**Goal.** Differentiable transitions, per-step loss signals and a joint
+policy-environment `Rune.scan` that compose with `Rune.vmap`, `Rune.jit`,
+`Rune.value_and_grad` and `Sofo.Optim.sketch_jit` on host and GPU.
 
-**Where it stands.** Measured on 2026-12-01, at float64, on the code at
-`5fd433e`:
+**What landed.**
 
-| what was differentiated | result |
-| --- | --- |
-| `Step.step` without the solver | finite |
-| `Solver.joints` / `contacts` / `iterate`, each alone | finite |
-| `Step.step` with the solver, 1 and 10 sweeps | **NaN** |
-| a 10-step `Rune.scan` rollout | ran in 0.60 s, NaN |
-| a 50-step rollout | ran in 2.59 s, NaN |
-
-So `Rune.grad` reaches through the whole scan-based step without raising —
-the M8 rewrite to scans did not cost differentiability, and the gathers and
-scatters it introduced are what a gradient needs — and the NaN has one cause:
-`Vec2.normalize`'s derivative does not exist at zero (`[-nan; -nan]`), and a
-joint at rest normalises an exactly-zero relative velocity on the first sweep.
-`doc/differentiable.md` §3 has the sites and the two candidate fixes; §4 has
-the risk list (contact events carry no gradient, and that matters *more* for a
-curvature method than for a first-order one).
-
-**Work.** The six stages of `doc/differentiable.md` §5, each with its gate:
-regularise the norms; a `Rollout` that is one `Rune.scan` agreeing with
-`Evaluate.episode`; gradients through an RNN policy against a finite-difference
-corpus; `jit` and `vmap` with the parameters as arguments; SOFO to
-`solve_rate = 1` on one `s` level; the same on `gfx1201`.
-
-**Acceptance.** `d(return)/d(dense_reward_scale)` against a central difference;
-`d(return)/d(gravity)` against the closed form; and the accuracy **stated on a
-corpus**, with the worlds where a contact event fires named rather than averaged
-into a mean. `doc/differentiable.md` §6.
-
-**Gate.** If the regularisation of §5.1 cannot be made to agree with a central
-difference to `1e-6` on a world with contacts, stop: the disagreement is a
-branch decision (a contact that switches) and not a tolerance, and the honest
-fallback is to state the domain — smooth stretches with a fixed active set —
-rather than to widen the tolerance until it passes.
+- `Vec2.normalize` regularised at `Vec2.normalize_eps = 1e-6`
+  (`v / max (norm v, 1e-6)`), `Vec2.norm` and `Vec2.hypot` guarded at zero with
+  double-`where` around `sqrt`, `Collision.polygon_polygon`'s `atan2` guarded on
+  zero-length inactive faces, and zero-slot denominators guarded in
+  `Body.recompute_mass` and `Step.motors`.
+- Fixed a pre-existing `[num_pairs; 1]` manifold slot-axis bug in
+  `Reward.counts` and `Observation.attention` on `Circle_polygon` and
+  `Circle_circle` pairs.
+- `Rollout` (`Carry`, `Outcome`, `init`, `step_control`, `step`, `actions`,
+  `scan`, with `frame_skip` scanned rather than unrolled and optional
+  `~remat:true` and `~reset`), `Reward.goal_offset` (`[2]`), `Action.channels`
+  and `Action.effort`, and `Observation.ptree` plus direct encoders.
+- Tests (`test/test_vec2.ml`, `test/test_rollout.ml`, 11 tests) and benchmark
+  (`bench/grad.ml`, CPU and `gfx1201`). See `doc/differentiable.md` and
+  `doc/log.md` §M9 for the corpus table and device timings.
 
 ## 6. Not in scope, and where each would go
 
@@ -714,7 +694,7 @@ is one the next session reopens.
 | --- | --- | --- |
 | Parity fixtures: a corpus recorded from JAX? | **No.** The evidence is the closed-form contact table, the physical laws, the agreement test and the golden stills. | `test/test_collision.ml`, `test/test_step.ml`, `test/test_compiled.ml`, `test/test_golden.ml` |
 | The throughput target | **Met on the device, not on the host.** 10⁴ step-worlds/s with images: 1 357 on one core, 11 710 on the GPU at 256 lanes. | §3a, §M8, `bench/device.ml` |
-| Gradients through the step | **Reversed on 2026-12-01: yes.** Wanted for SOFO-based training of RNN policies, so the transition is differentiated after all. Not built; §M9 and `doc/differentiable.md`. The block solver stays dropped. | §M9, `doc/differentiable.md` |
+| Gradients through the step | **Reversed on 2026-12-01: yes, implemented.** Differentiable transitions, per-step loss signals and joint policy-environment `Rollout.scan` are in `kinetix`; the block solver stays dropped. | §M9, `doc/differentiable.md`, `lib/rollout.ml` |
 | The `(package kinetix)` stanza | **Added**, with public libraries `kinetix`, `kinetix.render` and `kinetix.eval`, the public binary `kinetix-eval`, and a `dune.lock` that now includes it. | `dune-project`, `dune.lock` |
 | The block solver | **No**, with the gradients: it existed to make them differentiable. | — |
 | Pixel glyphs and anti-aliasing | **Ours**: derived glyphs and a one-pixel ramp, not the reference's atlas bitmaps. A policy trained here sees a slightly different image, and that is the accepted cost of an observation that moves smoothly. | `Pixel`'s doc |

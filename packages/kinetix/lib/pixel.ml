@@ -143,7 +143,7 @@ let convex_coverage ~antialias ~ppu ~xs ~ys ?n_vertices vertices =
 let disc_coverage ~antialias ~ppu ~xs ~ys ~centre ~radius =
   let dx = Nx.mul_s (Nx.sub xs (Vec2.x centre)) ppu in
   let dy = Nx.mul_s (Nx.sub ys (Vec2.y centre)) ppu in
-  let distance = Nx.sqrt (Nx.add (Nx.square dx) (Nx.square dy)) in
+  let distance = Vec2.hypot dx dy in
   coverage ~antialias (Nx.sub (Nx.add_s (Nx.mul_s radius ppu) 0.5) distance)
 
 (* The rotation spoke of a circle: a quad one pixel wide from the centre to the

@@ -28,6 +28,7 @@ end
 
 type ('s, 'd) t =
   { spec : Spec.t
+  ; pairing : Pairing.t
   ; params : ('s, 'd) Params.p
   ; action : Action.kind
   ; observation : Observation.kind
@@ -39,13 +40,15 @@ type ('s, 'd) t =
   }
 
 let make ?(auto_reset = true) spec ~params ~action ~observation ~reset () =
+  let pairing = Pairing.create spec in
   { spec
+  ; pairing
   ; params
   ; action
   ; observation
   ; reset
   ; auto_reset
-  ; step = Step.compile (Step.config spec) (Pairing.create spec) params.Params.physics
+  ; step = Step.compile (Step.config spec) pairing params.Params.physics
   }
 
 let spec t = t.spec
@@ -93,8 +96,7 @@ let window t ~control ~physics state =
     then founded, chosen, sum, info_chosen, info_last, state_k
     else (
       let state_next = Step.run t.step physics state_k control in
-      let reward = Reward.sparse spec state_next in
-      let info = Reward.info spec state_next in
+      let reward, info = Reward.sparse_and_info ~pairing:t.pairing spec state_next in
       let scores = Nx.not_equal_s reward 0. in
       let first = Nx.logical_and (Nx.logical_not founded) scores in
       let chosen = Nx.where first reward chosen in

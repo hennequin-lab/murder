@@ -157,12 +157,7 @@ let solve_contact physics b ia ib (m : ('s, 'd) Contact.Manifold.m) =
       (Nx.add im_a im_b)
       (Nx.add (Nx.mul ii_a (mass_at tangent r1)) (Nx.mul ii_b (mass_at tangent r2)))
   in
-  let mu =
-    Nx.sqrt
-      (Nx.add
-         (Nx.square (Nx.mul mu_a base_friction))
-         (Nx.square (Nx.mul mu_b base_friction)))
-  in
+  let mu = Vec2.hypot (Nx.mul mu_a base_friction) (Nx.mul mu_b base_friction) in
   let bound = Nx.mul mu new_acc_normal in
   let impulse_tangent = Nx.div (Nx.neg vt) (Vec2.zero_to_one inv_mass_tangent) in
   let acc_tangent = m.acc_tangent in

@@ -344,10 +344,17 @@ let polygon_polygon (a : ('s, 'd) body) (b : ('s, 'd) body) (prev : ('s, 'd) Mf.
      [[0; L]] and its x is the depth it reaches. *)
   let d = Nx.sub ref0 ref1 in
   let length = Vec2.norm d in
+  let dx = Vec2.x d
+  and dy = Vec2.y d in
+  (* Inactive and degenerate slots leave [d = (0, 0)], where [atan2]'s primal
+     is zero and its derivative divides by [|d|² = 0]; sending the origin to
+     [(0, 1)] keeps the zero angle and makes both forward and reverse mode
+     finite. *)
+  let dy_safe =
+    Nx.where (Nx.logical_and (Nx.equal_s dx 0.) (Nx.equal_s dy 0.)) (Nx.ones_like dy) dy
+  in
   let angle =
-    Nx.add
-      (Nx.scalar_at (Nx.beside d) (Nx.dtype d) Float.pi)
-      (Nx.atan2 (Vec2.x d) (Vec2.y d))
+    Nx.add (Nx.scalar_at (Nx.beside d) (Nx.dtype d) Float.pi) (Nx.atan2 dx dy_safe)
   in
   let clipped =
     let project point = Vec2.rot angle (Nx.sub point ref0) in

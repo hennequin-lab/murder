@@ -48,30 +48,52 @@ type ('a, 'd) t =
 (** The type for the quantities a reward reads, as tensors. *)
 type ('s, 'd) i = ((float, 's, 'd) Nx.t, 'd) t
 
-(** [info spec t] is [(solved, distance)] of the contacts [t] records. It reads
-    {!State.contact}, so it is the manifolds of the last step; a caller that
-    wants the reward of a step calls it on the state the step returned.
+(** [ptree ()] describes a {!t} to the transformations. *)
+val ptree : unit -> (((float, 's, 'd) Nx.t, 'd) t, 'd) Nx.Ptree.t
+
+(** [info ?pairing spec t] is [(solved, distance)] of the contacts [t] records.
+    It reads {!State.contact}, so it is the manifolds of the last step; a caller
+    that wants the reward of a step calls it on the state the step returned.
 
     The role masks are the state's: an inactive shape contributes nothing, and
     a contact whose two shapes are inactive cannot fire. A pair that is not a
     candidate — welded by a joint, or excluded by the collision matrix — has no
     manifold, so it cannot fire either, which is why a level can pin a hazard
     to the agent without making the task impossible. *)
-val info : Spec.t -> ('s, 'd) State.s -> ('s, 'd) i
+val info : ?pairing:Pairing.t -> Spec.t -> ('s, 'd) State.s -> ('s, 'd) i
 
-(** [sparse spec t] is the step's reward before shaping: [1] if a
+(** [sparse ?pairing spec t] is the step's reward before shaping: [1] if a
     role-product-2 contact is active, [−1] if a role-product-3 contact is,
     [0] otherwise. The hazard wins when both are true.
 
     It is the returned reward when {!Params.Task.dense_reward_scale} is zero,
     which is the sparse task the paper's general agent was also run on. *)
-val sparse : Spec.t -> ('s, 'd) State.s -> (float, 's, 'd) Nx.t
+val sparse : ?pairing:Pairing.t -> Spec.t -> ('s, 'd) State.s -> (float, 's, 'd) Nx.t
 
-(** [distance spec t] is the summed centroid distance over the
+(** [sparse_and_info ?pairing spec t] is [(sparse spec t, info spec t)] computed
+    in one pass over the candidate pairs. *)
+val sparse_and_info
+  :  ?pairing:Pairing.t
+  -> Spec.t
+  -> ('s, 'd) State.s
+  -> (float, 's, 'd) Nx.t * ('s, 'd) i
+
+(** [distance ?pairing spec t] is the summed centroid distance over the
     role-product-2 pairs. With no such pair it is [0], and the environment's
     dense term is then identically zero — a level without an agent-goal pair is
     a level with no shaping, not a level with a bonus. *)
-val distance : Spec.t -> ('s, 'd) State.s -> (float, 's, 'd) Nx.t
+val distance : ?pairing:Pairing.t -> Spec.t -> ('s, 'd) State.s -> (float, 's, 'd) Nx.t
+
+(** [goal_offset ?pairing spec t] is [[2]], the mean displacement
+    [pos_agent - pos_goal] over active role-product-2 candidate pairs, or
+    [(0, 0)] when the level has none.
+
+    On a level with one agent and one goal its squared norm is
+    [distance spec t]², while as a 2-vector it is linear in the shape
+    positions: passing it to a squared loss gives a full-rank 2×2 Gauss-Newton
+    block in [(x, y)] rather than the rank-1 projection along the line of sight
+    that differentiating the scalar {!val-distance} gives. *)
+val goal_offset : ?pairing:Pairing.t -> Spec.t -> ('s, 'd) State.s -> (float, 's, 'd) Nx.t
 
 (** [dense params ~last info] is the shaping term:
     [-(info.distance - last) × dense_reward_scale], or [0] when [last] is the

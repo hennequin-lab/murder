@@ -7,3 +7,10 @@
  (name device)
  (modules device)
  (libraries kinetix nx.amd rig rig.gpus base nx rune unix))
+
+(executable
+ (name grad)
+ (modules grad)
+ (libraries kinetix sofo nx.amd rig rig.gpus base nx rune unix)
+ (preprocess
+  (pps ppx_ptree)))

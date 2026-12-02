@@ -44,12 +44,13 @@
     stepped state. With auto-reset off, a terminal step returns the terminal
     state and a caller resets when it wants to.
 
-    {b Batching.} There is no batch here on purpose: a batch is {!Rune.vmap} over
-    the step, which is what makes the same code run one world and a thousand.
-    The environment holds only what vmap maps over as constants — the capacity,
-    the parameters, the two kinds and the reset — so the mapped program is one
-    compiled graph. A caller that wants a batch of independently reset worlds
-    vmaps {!step} and the reset function together; see [doc/plan.md] §M4. *)
+    {b Batching and differentiation.} {!val-step} runs the compiled {!Step.run}
+    built by {!make}, so it is fast in host loops and is not differentiable.
+    For a traced, differentiable, batched or compiled episode — including a
+    joint [Rune.scan] that steps an environment carry and a recurrent policy
+    together — use {!Rollout}, which takes the parameters, state and action as
+    explicit arguments and runs {!Step.val-step} with the same episode
+    semantics as 0/1 masks. *)
 
 type ('s, 'd) t
 
