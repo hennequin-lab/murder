@@ -189,19 +189,17 @@ let bwd p (res : ('p, ('w, 'd) Problem.value) residual) (ybar : ('w, 'd) Problem
   let cot_B = outer lm1 du in
   let grad_x0 = dl0 in
   (* Step 3: chain the net block cotangents to θ with a nested grad over one
-     scan of first-order blocks (no 2nd-order loss Hessians inside AD). *)
+     parallel map of first-order blocks (no 2nd-order loss Hessians inside AD). *)
   let rows_ptree = first_order_rows () in
   let ks = arange_at (beside us_t) p.Problem.dtype 0 horizon 1 in
   let grad_theta =
     Rune.grad
       p.Problem.params
       (fun theta ->
-         let _, rows =
-           Rune.scan
-             Nx.Ptree.unit
-             Nx.Ptree.(pair (pair tensor tensor) tensor)
-             rows_ptree
-             (fun () ((x_k, u_k), k) ->
+         let rows =
+           Rune.vmap
+             Nx.Ptree.(pair (pair tensor tensor) tensor @-> returns rows_ptree)
+             (fun ((x_k, u_k), k) ->
                 let f = p.Problem.dynamics theta ~k ~x:x_k ~u:u_k in
                 let a =
                   Rune.jacfwd' (fun x -> p.Problem.dynamics theta ~k ~x ~u:u_k) x_k
@@ -215,8 +213,7 @@ let bwd p (res : ('p, ('w, 'd) Problem.value) residual) (ybar : ('w, 'd) Problem
                 let lu =
                   Rune.grad' (fun u -> p.Problem.running_loss theta ~k ~x:x_k ~u) u_k
                 in
-                (), { First_order_rows.a; b; f; lx; lu })
-             ~init:()
+                { First_order_rows.a; b; f; lx; lu })
              ((x, us_t), ks)
          in
          let fx = Rune.grad' (fun x -> p.Problem.final_loss theta ~x) xs.(horizon) in

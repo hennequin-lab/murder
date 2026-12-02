@@ -52,7 +52,7 @@
 
 (** The per-step blocks of one linearization, with the horizon as their
     leading axis. Construct one with [Nx.Ptree.instantiate (module Rows)] and
-    let a [Rune.scan] over the horizon fill it in; that is how
+    let a [Rune.vmap] over the horizon fill it in; that is how
     [Dilqr.Solver.blocks] builds a tape, and how a caller assembles a problem
     of their own. *)
 module Rows : sig
@@ -66,9 +66,9 @@ module Rows : sig
     ; lux : 'a (** ∂²l_k/∂u∂x, shape [horizon; m; n] *)
     }
 
-  (** [walk c rows] is the structure of [rows], for [Rune.scan] and
-      [Nx.Ptree.map]. Exposed because [Nx.Ptree.instantiate (module Rows)] is
-      how a tape is built and traversed. *)
+  (** [walk c rows] is the structure of [rows], for [Rune.vmap], [Rune.scan]
+      and [Nx.Ptree.map]. Exposed because [Nx.Ptree.instantiate (module Rows)]
+      is how a tape is built and traversed. *)
   val walk : ('a, 'b, 'd, 'e) Nx.Ptree.Walk.cursor -> ('a, 'd) t -> ('b, 'e) t
 end
 

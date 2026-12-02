@@ -655,17 +655,14 @@ module Laplace = struct
     let rows =
       { Innovation_rows.du; dx; ff = t.feedforward; fb = t.feedback; chol = t.quu_chol }
     in
-    let _, per_step =
-      Rune.scan
-        Nx.Ptree.unit
-        (Nx.Ptree.instantiate (module Innovation_rows))
-        Nx.Ptree.tensor
-        (fun () row ->
+    let per_step =
+      Rune.vmap
+        Nx.Ptree.(instantiate (module Innovation_rows) @-> returns tensor)
+        (fun row ->
            (* The innovation is measured from the nominal, so the feedforward
               gain is part of it: it is what moves the mode off the nominal. *)
            let dw = row.Innovation_rows.du - (row.ff + matvec row.fb row.dx) in
-           (), precision_logp ~upper:(row.chol * exp (log_scale *$ -1.0)) dw)
-        ~init:()
+           precision_logp ~upper:(row.chol * exp (log_scale *$ -1.0)) dw)
         rows
     in
     let controls = sum ~axes:[ 0 ] per_step in

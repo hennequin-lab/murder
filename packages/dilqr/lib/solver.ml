@@ -92,17 +92,15 @@ let states p theta (x0 : ('w, 'd) Problem.value) (us : ('w, 'd) Problem.value)
   concatenate ~axis:0 [ unsqueeze ~axes:[ 0 ] x0; x ]
 
 (* [cost_of p theta xs us] is the running + final loss along the trajectory
-   ([horizon + 1; n]) under the controls ([horizon; m]), as one scan. *)
+   ([horizon + 1; n]) under the controls ([horizon; m]), with the running
+   losses mapped in parallel over the horizon. *)
 let cost_of p theta (xs : ('w, 'd) Problem.value) (us : ('w, 'd) Problem.value)
   : ('w, 'd) Problem.value
   =
-  let _, losses =
-    Rune.scan
-      Nx.Ptree.unit
-      Nx.Ptree.(pair (pair tensor tensor) tensor)
-      Nx.Ptree.tensor
-      (fun () ((x, u), k) -> (), p.Problem.running_loss theta ~k ~x ~u)
-      ~init:()
+  let losses =
+    Rune.vmap
+      Nx.Ptree.(pair (pair tensor tensor) tensor @-> returns tensor)
+      (fun ((x, u), k) -> p.Problem.running_loss theta ~k ~x ~u)
       ((slice [ R (0, p.Problem.horizon) ] xs, us), ks p us)
   in
   Infix.(p.Problem.final_loss theta ~x:(slice [ I p.Problem.horizon ] xs) + sum losses)
@@ -202,20 +200,17 @@ let step_blocks p theta (row : (('w, 'd) Problem.value, 'd) Step_rows.t)
 
 (* [blocks_t p theta xs us] computes the linearization of dynamics and losses
    along the trajectory ([horizon + 1; n]) under the controls ([horizon; m]),
-   as one scan. *)
+   mapped in parallel over the horizon. *)
 let blocks_t p theta (xs : ('w, 'd) Problem.value) (us : ('w, 'd) Problem.value)
   : (float, 'w, 'd) Lqr.tape
   =
   let rows =
     { Step_rows.x = slice [ R (0, p.Problem.horizon) ] xs; u = us; k = ks p us }
   in
-  let _, blocks =
-    Rune.scan
-      Nx.Ptree.unit
-      (step_rows ())
-      (block_rows ())
-      (fun () row -> (), step_blocks p theta row)
-      ~init:()
+  let blocks =
+    Rune.vmap
+      Nx.Ptree.(step_rows () @-> returns (block_rows ()))
+      (step_blocks p theta)
       rows
   in
   let xf = slice [ I p.Problem.horizon ] xs in
@@ -315,20 +310,17 @@ let step_tangent p theta ~dtheta (row : (('w, 'd) Problem.value, 'd) Step_rows.t
   { Tangent_data_rows.da; db; df; dlx; dlu }
 
 (* [tangent_t p theta ~dtheta xs us] is the tangent of the first-order data
-   along the stacked trajectory, as one scan over the horizon. *)
+   along the stacked trajectory, mapped in parallel over the horizon. *)
 let tangent_t p theta ~dtheta (xs : ('w, 'd) Problem.value) (us : ('w, 'd) Problem.value)
   : (float, 'w, 'd) Lqr.tangent
   =
   let rows =
     { Step_rows.x = slice [ R (0, p.Problem.horizon) ] xs; u = us; k = ks p us }
   in
-  let _, t =
-    Rune.scan
-      Nx.Ptree.unit
-      (step_rows ())
-      (tangent_data_rows ())
-      (fun () row -> (), step_tangent p theta ~dtheta row)
-      ~init:()
+  let t =
+    Rune.vmap
+      Nx.Ptree.(step_rows () @-> returns (tangent_data_rows ()))
+      (step_tangent p theta ~dtheta)
       rows
   in
   let xf = slice [ I p.Problem.horizon ] xs in

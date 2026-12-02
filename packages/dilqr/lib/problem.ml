@@ -132,21 +132,18 @@ let split_taus p taus =
   xs.(p.horizon) <- slice_last (row p.horizon) ~start:0 ~stop:p.n;
   xs, us
 
-(* The problem's own running + final losses along the trajectory, as one scan
-   over the stacked trajectory: one traced step for the whole horizon. *)
+(* The problem's own running + final losses along the trajectory, with the
+   running losses mapped in parallel over the horizon. *)
 let loss_of_taus_unbatched p theta taus =
   let horizon = p.horizon in
   let ks = arange_at (beside taus) p.dtype 0 horizon 1 in
-  let _, losses =
-    Rune.scan
-      Nx.Ptree.unit
-      Nx.Ptree.(pair tensor tensor)
-      Nx.Ptree.tensor
-      (fun () (row, k) ->
+  let losses =
+    Rune.vmap
+      Nx.Ptree.(pair tensor tensor @-> returns tensor)
+      (fun (row, k) ->
          let x = slice [ R (0, p.n) ] row in
          let u = slice [ R (p.n, p.n + p.m) ] row in
-         (), p.running_loss theta ~k ~x ~u)
-      ~init:()
+         p.running_loss theta ~k ~x ~u)
       (slice [ R (0, horizon) ] taus, ks)
   in
   let last = slice [ I horizon ] taus in
