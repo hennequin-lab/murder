@@ -5,6 +5,22 @@ changes do not need an entry.
 
 ## Unreleased
 
+### kinetix
+
+- New package (`kinetix`, `kinetix.render`, `kinetix.eval`, `kinetix-eval`): a
+  port of Kinetix and Jax2D on Nx and Rune — level I/O over the 74 bundled
+  `s`/`m`/`l` levels, closed-form 2-D collision manifolds, scanned Gauss–Seidel
+  solver, device-side pixel rasteriser, five observation and three action
+  encodings, procedural samplers, raylib viewer and evaluation metrics.
+- Differentiable rollouts (`Kinetix.Rollout`): `Vec2.normalize`
+  (`Vec2.normalize_eps = 1e-6`), `Vec2.norm`, `Vec2.hypot` and inactive-slot
+  denominators are regularised across zero; `Rollout.step`, `Rollout.actions`
+  and `Rollout.scan` run the masked episode transition and joint
+  policy-environment loop inside one `Rune.scan` (with optional `~remat` and
+  `~reset`); `Reward.goal_offset`, `Action.channels`, `Action.effort` and
+  `Observation.ptree` expose smooth per-step loss signals and structures for
+  `Rune.vmap`, `Rune.jit`, `Rune.value_and_grad` and `Sofo`.
+
 ### classic-attractors
 
 - New package: the Lorenz, Rössler, Thomas, Halvorsen, Aizawa and driven Duffing

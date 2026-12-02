@@ -1,0 +1,6 @@
+(library
+ (name kinetix)
+ (public_name kinetix)
+ (libraries base nx rune)
+ (preprocess
+  (pps ppx_ptree)))

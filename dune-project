@@ -68,6 +68,23 @@
   (name litany)))
 
 (package
+ (name kinetix)
+ (synopsis "Kinetix environments, renderer and metrics on the Raven stack")
+ (description
+  "A 2-D rigid-body world and the environment family built on it: the level format, the engine, the action and observation encodings, the reward, a pixel renderer on the device, the episode loop, the two level samplers and the evaluation metrics. A port of FLAIROx/Kinetix and of the Jax2D engine it embeds.")
+ (depends
+  (ocaml
+   (>= 5.5.0))
+  dune
+  base
+  nx
+  rune
+  ppx_ptree
+  raylib
+  munin
+  (windtrap :with-test)))
+
+(package
  (name classic-attractors)
  (synopsis "Classic low-dimensional attractors on the Raven stack")
  (description

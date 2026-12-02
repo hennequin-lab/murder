@@ -1,0 +1,16 @@
+(executables
+ (names pixel jit batch)
+ (modules pixel jit batch)
+ (libraries kinetix base nx rune unix))
+
+(executable
+ (name device)
+ (modules device)
+ (libraries kinetix nx.amd rig rig.gpus base nx rune unix))
+
+(executable
+ (name grad)
+ (modules grad)
+ (libraries kinetix sofo nx.amd rig rig.gpus base nx rune unix)
+ (preprocess
+  (pps ppx_ptree)))
