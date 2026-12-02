@@ -7,7 +7,7 @@ a port of [FLAIROx/Kinetix](https://github.com/FlairOx/Kinetix) and of the engin
 it embeds, [Jax2D](https://github.com/MichaelTMatthews/Jax2D), to OCaml on
 `nx`/`rune`. There is no Python anywhere in the build or the run.
 
-**Status: M1–M8 implemented.** A level file reads and writes back byte for byte,
+**Status: M1–M8 implemented, M9 (a differentiable rollout) specified.** A level file reads and writes back byte for byte,
 the engine steps, the pixel renderer draws, the environment runs episodes, and
 both samplers produce playable levels. `./dev check` is green and the package's
 suite is 78 tests over 16 suites, from the closed-form contact table to a still
@@ -20,7 +20,9 @@ core, 64 worlds cost 177 µs a step-world and 774 µs with an image (5 533
 step-worlds/s, 1 222 images/s); on a Radeon AI PRO R9700 at 256 worlds, **64 µs
 and 85 µs — 15 500 step-worlds/s and 11 700 images/s**, which is the throughput
 `doc/plan.md` §3a budgets, met on the device and nowhere on the host.
-[`doc/log.md`](doc/log.md) has the numbers;
+[`doc/differentiable.md`](doc/differentiable.md) is the hand-off for the
+differentiable path — what already differentiates, and the one thing that does
+not; [`doc/log.md`](doc/log.md) has the numbers;
 [`doc/plan.md`](doc/plan.md) the plan and the handoff;
 [`doc/notes/`](doc/notes) the reference's behaviour, file by file and formula by
 formula.

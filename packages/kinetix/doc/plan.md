@@ -28,6 +28,14 @@ next pass: the `env_params` float32 round trip, the host-side sampler, the entit
 observation's missing per-node gravity, the render/step ratio the compiled path
 exposed (now closed), and the renderer's separability.
 
+**A differentiable path is now wanted** — for SOFO-based training of RNN
+policies — which reverses §8's answer on gradients. It is not built. §M9 is the
+milestone and [`doc/differentiable.md`](doc/differentiable.md) is its hand-off:
+what already differentiates, the one hard blocker (a NaN derivative in
+`Vec2.normalize` at zero, which every world at rest hits on its first sweep),
+the risk list, and the work order with a gate per stage. **Read that note before
+touching the solver**, and read §8's row on gradients for what it reverses.
+
 This file is the plan *and* the handoff note. A cold session should need nothing
 else.
 
@@ -466,7 +474,7 @@ writes `eval/*` keys and no others.
 **Demo.** `dune exec -- kinetix-eval --suite s --policy random --attempts 20
 --munin`, then `dune exec -- munin runs`.
 
-### M8 — the scan, the batch, and (optionally) gradients (L)
+### M8 — the scan and the batch (L)
 
 **Where this stands, measured — M8 is done.** The scans are in. At
 `l`/`h4_cartpole`, warm, this CPU, from `bench/jit.ml`, best of 50 short rounds:
@@ -596,7 +604,12 @@ subgradient at best. `Params` stays a `ptree` (it costs nothing and is the Raven
 idiom); the gradient work below is scope we *choose*, with its own statement of
 accuracy.
 
-**Gradients: not in scope, by decision (§8).** The reference does not
+**Gradients: not in scope, by decision of 2026-12-01 — since reversed.** The
+operator wanted SOFO-trained RNN policies, so §M9 and `doc/differentiable.md`
+now specify the differentiable path. What follows is the earlier reasoning,
+kept because the prior art it cites is what a future session needs:
+
+ The reference does not
 differentiate its transition (`KinetixEnv.step` wraps the observation and the
 whole `EnvState` in `jax.lax.stop_gradient`; `jax.value_and_grad` appears only
 in the losses of PPO, SFL and the behaviour-cloning script), and this port is
@@ -610,6 +623,50 @@ make the friction implicit — is dropped with the question. Should it come back
 the block solver's shape was `Solver.block : linear:[`Cholesky | `Batched] ->
 ...` over the same row data, and the corpus statement of accuracy the block
 solver needed is in this plan's history.
+
+### M9 — a differentiable rollout (M/L, not started)
+
+**Goal.** `Rune.grad` of a policy's return through a whole episode, and a GGN
+vector product on top of it, so that SOFO can train an RNN policy against a
+Kinetix world. Not a differentiable *renderer* and not a differentiable level
+builder: the transition and the episode loop.
+
+**Where it stands.** Measured on 2026-12-01, at float64, on the code at
+`5fd433e`:
+
+| what was differentiated | result |
+| --- | --- |
+| `Step.step` without the solver | finite |
+| `Solver.joints` / `contacts` / `iterate`, each alone | finite |
+| `Step.step` with the solver, 1 and 10 sweeps | **NaN** |
+| a 10-step `Rune.scan` rollout | ran in 0.60 s, NaN |
+| a 50-step rollout | ran in 2.59 s, NaN |
+
+So `Rune.grad` reaches through the whole scan-based step without raising —
+the M8 rewrite to scans did not cost differentiability, and the gathers and
+scatters it introduced are what a gradient needs — and the NaN has one cause:
+`Vec2.normalize`'s derivative does not exist at zero (`[-nan; -nan]`), and a
+joint at rest normalises an exactly-zero relative velocity on the first sweep.
+`doc/differentiable.md` §3 has the sites and the two candidate fixes; §4 has
+the risk list (contact events carry no gradient, and that matters *more* for a
+curvature method than for a first-order one).
+
+**Work.** The six stages of `doc/differentiable.md` §5, each with its gate:
+regularise the norms; a `Rollout` that is one `Rune.scan` agreeing with
+`Evaluate.episode`; gradients through an RNN policy against a finite-difference
+corpus; `jit` and `vmap` with the parameters as arguments; SOFO to
+`solve_rate = 1` on one `s` level; the same on `gfx1201`.
+
+**Acceptance.** `d(return)/d(dense_reward_scale)` against a central difference;
+`d(return)/d(gravity)` against the closed form; and the accuracy **stated on a
+corpus**, with the worlds where a contact event fires named rather than averaged
+into a mean. `doc/differentiable.md` §6.
+
+**Gate.** If the regularisation of §5.1 cannot be made to agree with a central
+difference to `1e-6` on a world with contacts, stop: the disagreement is a
+branch decision (a contact that switches) and not a tolerance, and the honest
+fallback is to state the domain — smooth stretches with a fixed active set —
+rather than to widen the tolerance until it passes.
 
 ## 6. Not in scope, and where each would go
 
@@ -657,7 +714,7 @@ is one the next session reopens.
 | --- | --- | --- |
 | Parity fixtures: a corpus recorded from JAX? | **No.** The evidence is the closed-form contact table, the physical laws, the agreement test and the golden stills. | `test/test_collision.ml`, `test/test_step.ml`, `test/test_compiled.ml`, `test/test_golden.ml` |
 | The throughput target | **Met on the device, not on the host.** 10⁴ step-worlds/s with images: 1 357 on one core, 11 710 on the GPU at 256 lanes. | §3a, §M8, `bench/device.ml` |
-| Gradients through the step | **No.** The library is used for policy gradients; the transition is not differentiated. §M8's gradient work is dropped, and the block solver with it. | §M8's "not a Kinetix feature", `Solver`'s doc |
+| Gradients through the step | **Reversed on 2026-12-01: yes.** Wanted for SOFO-based training of RNN policies, so the transition is differentiated after all. Not built; §M9 and `doc/differentiable.md`. The block solver stays dropped. | §M9, `doc/differentiable.md` |
 | The `(package kinetix)` stanza | **Added**, with public libraries `kinetix`, `kinetix.render` and `kinetix.eval`, the public binary `kinetix-eval`, and a `dune.lock` that now includes it. | `dune-project`, `dune.lock` |
 | The block solver | **No**, with the gradients: it existed to make them differentiable. | — |
 | Pixel glyphs and anti-aliasing | **Ours**: derived glyphs and a one-pixel ramp, not the reference's atlas bitmaps. A policy trained here sees a slightly different image, and that is the accepted cost of an observation that moves smoothly. | `Pixel`'s doc |
@@ -711,15 +768,20 @@ The GPU and the host agree exactly: 0 difference over 192 numbers of an
 
 **What is left is not a milestone, it is three decisions and one experiment.**
 
-1. **Put the training loop on the device.** The measurement says the GPU is the
-   only way to §3a's target and that it needs ≥ 64 lanes. What is missing is not
-   speed but shape: `Env.step` and `Step.step` are host-driven loops, and the
-   batched path that reaches 11 710 images/s is `Rune.vmap` over
+1. **M9, the differentiable rollout** — the current work. Read
+   [`doc/differentiable.md`](doc/differentiable.md) first: it records what
+   already differentiates, the one hard blocker (a NaN derivative in
+   `Vec2.normalize` at zero, hit by every world at rest), the six stages with
+   their gates, and the things not to do. §M9 is the milestone.
+2. **Then the device, if the policy wants it.** The measurement says the GPU is
+   the only way to §3a's target and that it needs ≥ 64 lanes. What is missing is
+   not speed but shape: `Env.step` and `Step.step` are host-driven loops, and
+   the batched path that reaches 11 710 images/s is `Rune.vmap` over
    `(params, state, control)` as arguments — which is `bench/device.ml`'s
    `make_batched_step`. Whether `Env` grows a batched form or a training loop
-   calls the step directly is the next design question, and it is the only one
-   that stands between this package and a policy.
-2. **Nothing else.** §8 records the operator's answers to the seven questions:
+   calls the step directly is a design question M9 answers for the
+   differentiable path and this one would answer for the plain one.
+3. **Nothing else.** §8 records the operator's answers to the seven questions:
    parity fixtures are not wanted, the gradient work is not wanted, the block
    solver goes with it, the package is proper, the derived glyphs and the
    anti-aliasing stay, and the PNG encoder stays stored-deflate.
@@ -800,3 +862,38 @@ never happened — set `JITCACHE=0` when a compile time is the number you want.
   and 1222 with, at 64 worlds, against the ≥ 10⁴ the section asks for. The
   renderer is at its memory floor; the number or the parallelism has to move, and
   that is §8's decision, and the GPU meets it.
+
+- **Differentiability pass (this one).** The operator wants SOFO-trained RNN
+  policies, which reverses §8's answer on gradients. No code was written for it:
+  the pass was a probe, and it is written up in
+  [`doc/differentiable.md`](doc/differentiable.md) with §M9 as the milestone.
+
+  What the probe says. `Rune.grad` against `Step.step` **works** — through
+  `Collision`'s `argmax`/`argsort`/`take`, through the scan-based
+  `Solver.iterate`'s gathers and scatters, in float64 — and a 50-step rollout
+  differentiates eagerly in 2.6 s. So the M8 rewrite to scans did not cost
+  differentiability; it is what makes a gradient through a rollout thinkable.
+
+  What it also says: the gradient of a world **at rest** is NaN, and there is
+  one cause. `Vec2.normalize`'s derivative does not exist at zero
+  (`[-nan; -nan]`, against `[0; 1e8]` at `|v| = 1e-8`), and a joint whose
+  attachment points move together normalises an exactly-zero relative velocity
+  on the first sweep of every episode. The forward pass is fine because
+  `zero_to_one` guards the length; the derivative is not. That is presumably
+  why the reference wraps its whole transition in `jax.lax.stop_gradient`, and
+  it is the first thing M9's work order fixes — with an epsilon in `Vec2`'s doc
+  comment and a finite-difference gate, not with a mask (`0 × NaN` is still
+  NaN).
+
+  The note also carries the risk that matters more for a curvature method than
+  for a first-order one: contact events — a flag flipping, the SAT axis, the
+  reference face — carry no gradient, so a GGN built across a step where the
+  active set changes is wrong rather than noisy. M9's gate says to state the
+  domain rather than to widen the tolerance.
+
+  **Housekeeping, and a warning for the next session.** This branch was merged
+  into `main` and a concurrent session in the same checkout reset `main` past
+  it; the work survives on branch `kinetix` (`5fd433e`) but `main` does not
+  contain it. `doc/differentiable.md` §0 says so at the top, because a cold
+  session that finds `packages/kinetix/` untracked in `main` will otherwise
+  rebuild what is already here.
