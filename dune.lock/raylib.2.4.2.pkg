@@ -5,16 +5,7 @@
   ((action
     (progn
      (when %{pkg-self:dev} (run dune subst))
-     (run
-      env
-      (when false "")
-      dune
-      build
-      -p
-      %{pkg-self:name}
-      -j
-      %{jobs}
-      @install))))))
+     (run env dune build -p %{pkg-self:name} -j %{jobs} @install))))))
 
 (depends
  (choice

@@ -12,7 +12,7 @@
   ((source
     https://github.com/ocaml-dune/opam-repository-relocatable.git#d64df82c7e16de819a770cabf4066a06243ed80b))
   ((source
-    https://github.com/ocaml/opam-repository.git#cf278fd2403a3eb2aa0e4240295fadbabd5c6327))))
+    https://github.com/ocaml/opam-repository.git#efadabaab27ef54e4afe98e170fa7c0819a1e819))))
 
 (expanded_solver_variable_bindings
  (variable_values
