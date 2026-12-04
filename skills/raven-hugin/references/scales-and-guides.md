@@ -220,8 +220,8 @@ val colors : int -> t -> Color.t array
 
 A continuous colour role reads the scheme's gradient; a band scale gives
 each category the next colour of the palette. Without a scheme, a continuous
-scale uses the theme's scheme (viridis) and a band scale its palette
-(tableau10).
+scale uses the theme's scheme (`viridis`) and a band scale its palette
+(darkened `tableau10` in `Theme.default`).
 
 | Use | Schemes |
 | --- | --- |

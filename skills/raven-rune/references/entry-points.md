@@ -119,7 +119,8 @@ derivative of the steps taken; the test has none.
 Both trace their step once per trace of the loop. Side effects in a step run
 once per trace. A step that produces a row but has no `scan` output writes it
 into a carry array with `Nx.scatter ~axis:0 p row a`, where `p` is the step's
-count in the carry.
+count in the carry (compiled, this updates `a` in place with only its updates
+when `a` is the carry itself).
 
 ## Branches
 
@@ -130,9 +131,9 @@ val cond : ('b,'d) Ptree.t -> 'd Nx.bool_t -> (unit -> 'b) -> (unit -> 'b) -> 'b
 
 `switch b i branches` takes branch `i` of `branches`. Every branch is traced;
 only the taken one computes, so a branch not taken does no work, raises no
-check, adds nothing to a total, and produces no NaN. All branches must return
-the same visits, dtypes, shapes and device sets. `cond` is `switch` on a
-boolean; a NaN compares false.
+check, adds nothing to a total, emits nothing to a probe, and produces no
+NaN. All branches must return the same visits, dtypes, shapes and device sets.
+`cond` is `switch` on a boolean; a NaN compares false.
 
 Under `vmap`, if `i` is the same in every lane the branch runs over the lanes.
 If it differs, each branch some lane takes runs over every lane, and a lane
@@ -160,7 +161,7 @@ sees `remat s f` as `f`.
 ## Compilation
 
 ```ocaml
-val jit : ?beam:int -> ?parallel:int -> ('a -> 'b, 'd) Ptree.fn -> ('a -> 'b) -> 'a -> 'b
+val jit  : ?beam:int -> ?parallel:int -> ('a -> 'b, 'd) Ptree.fn -> ('a -> 'b) -> 'a -> 'b
 val jit' : ?beam:int -> ?parallel:int -> (t -> t) -> t -> t
 ```
 
@@ -169,17 +170,17 @@ val jit' : ?beam:int -> ?parallel:int -> (t -> t) -> t -> t
 ## One-array forms
 
 ```ocaml
-val jvp'   : (t -> t) -> t -> t -> t * t
-val jacfwd' : (t -> t) -> t -> t
-val grad'  : (t -> t) -> t -> t
+val jvp'            : (t -> t) -> t -> t -> t * t
+val jacfwd'         : (t -> t) -> t -> t
+val grad'           : (t -> t) -> t -> t
 val value_and_grad' : (t -> t) -> t -> t * t
-val vjp'   : (t -> t) -> t -> t * (t -> t)
-val jacrev' : (t -> t) -> t -> t
-val scan'  : (t -> t -> t * t) -> init:t -> t -> t * t
-val cond'  : 'd Nx.bool_t -> (unit -> t) -> (unit -> t) -> t
-val iterate' : max:int -> until:(t -> 'd Nx.bool_t) -> (t -> t) -> t -> t
-val vmap'  : ?axis:axis -> (t -> t) -> t -> t
-val jit'   : ?beam:int -> ?parallel:int -> (t -> t) -> t -> t
+val vjp'            : (t -> t) -> t -> t * (t -> t)
+val jacrev'         : (t -> t) -> t -> t
+val scan'           : (t -> t -> t * t) -> init:t -> t -> t * t
+val cond'           : 'd Nx.bool_t -> (unit -> t) -> (unit -> t) -> t
+val iterate'        : max:int -> until:(t -> 'd Nx.bool_t) -> (t -> t) -> t -> t
+val vmap'           : ?axis:axis -> (t -> t) -> t -> t
+val jit'            : ?beam:int -> ?parallel:int -> (t -> t) -> t -> t
 ```
 
 `jacfwd' f x` has shape `shape (f x) @ shape x`; column `k` is the tangent
@@ -193,6 +194,7 @@ along element `k` of `x` in C order, computed in one forward pass.
 Rune.derivations ()   (* programs derived from compiled calls, this domain *)
 Rune.evaluations ()   (* compiled calls the compiler declined, this domain *)
 Rune.variants ()      (* variants lowered and linked, this domain *)
+Rune.lowerings ()     (* times compiled programs were lowered to tolk graphs *)
 ```
 
 These are for the suites, not for application code.

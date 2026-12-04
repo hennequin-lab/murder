@@ -27,30 +27,31 @@ These are the lab's rules, from `AGENTS.md` and the code in `packages/`.
 ## The type
 
 ```ocaml
-type ('v, 's, 'd) Nx.t
+type (!'v, !'s, +!'d) Nx.t
 ```
 
-- `'v` is the OCaml value type (`float`, `int`, `Complex.t`, `bool`).
+- `'v` is the OCaml value type (`float`, `int`, `int32`, `int64`, `Complex.t`, `bool`).
 - `'s` is the storage dtype (`Nx.float32_elt`, ...).
-- `'d` is the **device set** brand, a phantom type.
+- `'d` is the **device set** brand, a covariant phantom type.
 
 Named aliases hide the first two:
 
 ```ocaml
-Nx.float32_t   (* = (float, Nx.float32_elt, 'd) Nx.t *)
-Nx.float64_t
-Nx.int32_t
-Nx.bool_t
+'d Nx.float32_t   (* = (float, Nx.float32_elt, 'd) Nx.t *)
+'d Nx.float64_t
+'d Nx.int32_t
+'d Nx.bool_t
 ```
 
 A value carries a shape (`int array`, at most `Nx_array.Layout.max_rank`
 axes) and a placement over its set. `Nx.shape`, `Nx.dtype`, `Nx.ndim`,
-`Nx.dim i`, `Nx.numel` are cheap and never read elements.
+`Nx.dim i`, `Nx.numel`, `Nx.nbytes` are cheap and never read elements.
 
 Dtype values are ordinary values: `Nx.float32`, `Nx.int64`, `Nx.bool`.
 `Nx.Dtype.name (dtype x)` gives the name; `Nx.Dtype.is Nx.Dtype.Float dt`
-tests the kind. A scalar literal in `+$`, `*$` and friends is `'v`, so
-`x *$ 2.0` works on floats and `i +$ 1` on ints.
+tests the kind (`Float`, `Complex`, `Signed`, `Unsigned`, `Boolean`). A scalar
+literal in `+$`, `*$` and friends is `'v`, so `x *$ 2.0` works on floats and
+`i +$ 1` on ints.
 
 ## Two kinds of value: host and placed
 
@@ -88,11 +89,11 @@ device `x` lies on, and no sum, so a value made there combines with `x`.
 
 ```ocaml
 let device = ...                      (* Rig.host or a GPU, see raven-rig *)
-module D = (val Nx.devices [ device ])
+module D = (val Nx.devices ?kernels [ device ])
 let placement = D.on                  (* whole value on every device *)
 ```
 
-`Nx.devices` mints a fresh brand. `Nx.Prim.has_kernels s` says whether the
+`Nx.devices` mints a fresh brand. `Nx.Devices.has_kernels s` says whether the
 set computes eagerly. Two sets never meet in typed code, even over the same
 devices: `Nx.devices (Nx.Devices.to_list Nx.Host.v)` is a second, distinct
 host set, which the tests use to prove code is placement-polymorphic.
@@ -108,6 +109,7 @@ Placements (`Nx.Placement`):
 | `partial m sums cuts` | a sum over the mesh axes `sums` |
 | `closed p` | no longer a sum |
 | `uncut p` | whole on each device `p` cuts |
+| `cut_axes p` | axes that `p` cuts into two or more windows |
 | `equal p q`, `same p q` | same windows / same brand |
 | `devices p` | the set |
 
@@ -116,18 +118,18 @@ it rearranges. `Nx.placement x` reads where a value lies. Operations compute
 where their operands lie and move nothing: a mismatch raises
 `Invalid_argument` and the message names the `Nx.place` call to write.
 
-On a set without kernels, only host-only sets compute eagerly (through
-`nx.cpu`); every other eager operation raises and names the placement or
-compiler that would compute it. `nx.cuda` supplies kernels for NVIDIA
-`sm_89` GPUs, but a set minted by `Nx.devices [ gpu ]` has none, so the
-lab's GPU code is computed by `Rune.jit`. Build models, optimizer state and
-data on the host, and place them on `D.on` only at the boundary of the
-jitted function that consumes them. A key goes on the device with
-`Nx.Rng.place D.on k` at that boundary, not when it is created. A jitted step
-returns device values, so a recursive training loop keeps them there.
+Without `~kernels`, only host-only sets compute eagerly (through `nx.cpu`);
+every other eager operation (other than creations) raises and names the
+placement or compiler that would compute it. `nx.cuda` (`sm_89`), `nx.amd`
+(RDNA4) and `nx.metal` (Apple7+) supply eager GPU kernels when passed to
+`Nx.devices ~kernels`. For sets without kernels, `Rune.jit` compiles for the
+GPU: build models, optimizer state and data on the host, and place them on
+`D.on` only at the boundary of the jitted function that consumes them. Place
+keys with `Nx.Rng.place D.on k` at that boundary, not at creation. A jitted
+step returns device values, so a recursive training loop keeps them there.
 
 Read `references/devices.md` for routing rules, multi-device placement, and
-the GPU lifecycle.
+the GPU boundary.
 
 ## Shape, movement, indexing
 
@@ -142,6 +144,7 @@ concatenate ~axis:0 [ a; b ]
 stack ~axis:0 [ a; b ]
 split ~axis:0 3 x
 pad [| (0, 1); (0, 0) |] 0. x
+extend ~axis:0 `Symmetric_whole (2, 2) x
 tile [| 2; 1 |] x
 repeat ~axis:1 3 x
 flip ~axes:[ 0 ] x
@@ -167,16 +170,17 @@ scatter ~axis:0 positions updates x
 | `N` | a new axis of extent 1 |
 | `L [i; j]` | written positions; a gather |
 | `T t` | positions in data; a gather |
-| `D (start, n)` | a window of `n` from a data start; a gather |
+| `D (start, n)` | a window of `n` from a 0-d data start (clamped); a gather |
 | `M mask` | positions where a boolean mask holds; a gather |
 
 Written positions are checked and may be negative. Positions held in data
 (`T`, `take`, `scatter`) never raise and never count from the end: out of
-range reads zero and its write is dropped. That is what makes gather and
-add-scatter adjoint; state a loud failure with `Nx.check` if you need one.
+range reads zero and its write is dropped. That makes gather and add-scatter
+adjoint; state a loud failure with `Nx.check` if you need one.
 
-`reshape` and `transpose` return views when the layout allows. A view is
-fine; a `donate`d operand still cannot be written in place through a view.
+`reshape` and `transpose` return views when the layout allows. A view shares
+memory with its operand, so a `donate`d operand cannot be written in place
+through a view.
 
 ## Maths
 
@@ -198,20 +202,25 @@ elementwise binary; `maximum_s`/`minimum_s` take a scalar. The lab's ReLU is
 
 Reductions take `~axes:int list` (not `axis`), `~keepdims`, and preserve the
 dtype: `sum`, `prod`, `mean`, `max`, `min`, `var ~ddof`, `std ~ddof`,
-`logsumexp`, `argmax ~axis`, `cumsum ~axis`, `softmax ?where ~axes ~scale`,
-`log_softmax ?where`, `standardize ?axes ?eps ?scale ?shift`,
-`moments_ranges`, `rms_norm ?axes ?eps ?scale`. `associative_scan` is the
-tree scan for an associative elementwise `f`. `histogram dims` counts points
-into cells and `weighted_histogram ~weights dims` sums their weights.
+`logsumexp`, `logmeanexp`, `argmax ~axis`, `cumsum ~axis`, `logcumsumexp ~axis`,
+`ewma ~alpha`, `softmax ?where ~axes ~scale`, `log_softmax ?where`,
+`standardize ?axes ?eps ?scale ?shift`, `moments_ranges`,
+`rms_norm ?axes ?eps ?scale`. `associative_scan` is the tree scan for an
+associative elementwise `f`. `histogram dims` counts points into cells and
+`weighted_histogram ~weights dims` sums their weights.
 
 Broadcasting aligns from the right: `[2;3]` with `[3]` works, `[2;3]` with
 `[2]` does not. Print shapes before an operation that surprises you.
 
-Linear algebra: `matmul`, `dot`, `matmul_segments`, `contract`, `einsum`,
-`rearrange`, `matrix_transpose`, `matrix_power`, `tril`, `triu`, `diagonal`,
-`diag`, `eye`, `cholesky ~triangle`, `qr ~factors`, `lu`, `svd`, `svdvals`,
-`eigh`, `eigvalsh`, `det`, `solve`, `solve_triangular`, `inv`, `lstsq`,
-`attention ~acc ~kv q`.
+Linear algebra: `matmul`, `dot`, `matmul_segments`, `map_segments`,
+`reduce_segments`, `reduce_ranges`, `contract`, `einsum`, `rearrange`,
+`matrix_transpose`, `matrix_power`, `tril`, `triu`, `diagonal`, `diag`,
+`eye`, `cholesky ~triangle`, `qr ~factors`, `lu`, `svd`, `svdvals`, `eigh`,
+`eigvalsh`, `eig`, `eigvals`, `det`, `slogdet`, `solve`,
+`solve_triangular`, `inv`, `lstsq`, `pinv`, `vector_norm`, `matrix_norm`,
+`matrix_rank`, `cond`, `attention ~acc ~kv q` (with `Dense` or `Paged`
+`kv`, optional `?keep`, returning `o * lse`).
+
 `matmul_segments ids x w` multiplies each row of `x` by the matrix its id
 names, for routed experts. `matmul`, `dot`, `matmul_segments`, `inner`,
 `tensordot`, `vdot`, `vecdot`, `contract` and `einsum` take `~sum:true` to
@@ -247,8 +256,10 @@ let params = Nx.Ptree.instantiate (module Params)
 
 Then `Rune.grad params f`, `Nx.Ptree.place (module Params) placement p`,
 `Nx.Ptree.cast (module Params) Nx.float64 p`, `Nx.Ptree.map`,
-`Nx.Ptree.map2`, `Nx.Ptree.fold`, `Nx.Ptree.dot`, `Nx.Ptree.norm`,
-`Nx.Ptree.scale`, `Nx.Ptree.axpy` all work on it.
+`Nx.Ptree.map2`, `Nx.Ptree.fold`, `Nx.Ptree.donate`, `Nx.Ptree.dot`,
+`Nx.Ptree.norm`, `Nx.Ptree.scale`, `Nx.Ptree.axpy` all work on it.
+For a type of fixed arrays only (`'d t`), use `Nx.Ptree.v walk` and
+`Nx.Ptree.place_fixed walk`.
 
 For a structure built from other structures, use `Nx.Ptree.v` with
 `Nx.Ptree.Walk.structure` and `Walk.under`; `Nx.Ptree.nest` nests a module
@@ -271,17 +282,19 @@ let draw () =
 - `Nx.Rng.key seed` is a host key; equal seeds give equal keys.
 - `with_key k f` runs `f` in a scope rooted at `k`; draws without `~key`
   take the scope's next key.
-- `split ?n k`, `split_batch ~n k`, `fold_in k i`, `fold_in_tensor k i`
-  derive independent keys; `fold_in_tensor` takes an int64 tensor, so cast a
-  loop's int32 index with `Nx.cast Nx.int64 i`. A key is spent once used: do
-  not reuse one two ways.
+- `split ?n k`, `split_batch ~n k`, `reshape shape k`, `fold_in k i`,
+  `fold_in_tensor k i` derive independent keys or rearrange batches;
+  `fold_in_tensor` takes an `int64` tensor, so cast a loop's `int32` index
+  with `Nx.cast Nx.int64 i`. A key is spent once used: do not reuse one
+  two ways.
 - `Nx.Rng.place p k` moves a key; a placement that cuts the words' axis
-  holds no key.
+  holds no key. `Nx.Rng.walk` and `Nx.Rng.ptree` walk keys in structures.
 - Samplers: `normal`, `uniform`, `exponential`, `gumbel` and `bits` have
   host and `_at` forms; `randint`, `bernoulli`, `gamma`, `beta`, `poisson`,
-  `binomial`, `von_mises`, `truncated_normal`, `dirichlet` and `categorical`
-  take tensors as parameters and draw where those lie. `permute ~n i` is a
-  keyed bijection of `[0, n)` for shuffling indices.
+  `binomial`, `von_mises`, `truncated_normal`, `dirichlet`, `categorical`
+  and `permutation`/`permutation_at` take tensors or sizes as parameters and
+  draw where those lie. `permute ~n i` is a keyed bijection of `[0, n)` for
+  shuffling indices.
 
 Inside `Rune.jit`, a draw without `~key` raises. In a scan or iterate step,
 draw from `fold_in_tensor k (Nx.cast Nx.int64 i)` with the step index; see
@@ -289,9 +302,10 @@ draw from `fold_in_tensor k (Nx.cast Nx.int64 i)` with the step index; see
 
 ## Donation and checks
 
-`Nx.donate x` gives `x` up as a handle. A consumer may write its result over
-the donor's memory, and the donor dies after the consumer checks its
-operands. In practice:
+`Nx.donate x` **ends `x` immediately**: every later use of `x` raises
+`Invalid_argument` saying `x` was donated, while `x`'s shape, dtype and
+placement still answer. It returns a handle whose memory a consumer may write
+its result over:
 
 ```ocaml
 let x = Nx.set [ I i ] row (Nx.donate x)   (* writes in place *)
@@ -303,14 +317,18 @@ other value over the memory makes it shared and forces fresh memory.
 
 `Nx.check s ok data fail` raises a data-dependent failure. On the host it
 raises at the call; on another set it is deferred to the next wait on that
-set, so a check never makes the host wait. `fail` receives the first failing
-index and the structure at that index.
+set, so a check never makes the host wait. `Nx.wait_checks ()` waits across
+every set for pending checks. `fail` receives the first failing index and
+the structure at that index.
 
 ## Reading values
 
 `Nx.to_array`, `Nx.item` and `Nx.to_bigarray` copy to the host and wait for
-the set. Use them at the edge of a computation, not inside a loop or a
-traced function. Under `Rune.jit`, `Nx.item` of a traced value raises.
+the set. `Nx.Host.read x f` reads a host value as a 1-D bigarray in place
+without copying when C-contiguous; `Nx.Host.wrap shape ba` wraps a 1-D
+bigarray as a host tensor without copying. Use reads at the edge of a
+computation, not inside a loop or a traced function. Under `Rune.jit`,
+`Nx.item` of a traced value raises.
 
 `Nx.to_string`, `Nx.print` and `Nx.pp` are for diagnostics. `Nx.map_item f x`
 applies an OCaml function per element on the host; it is not traceable and
@@ -328,14 +346,13 @@ should not appear in hot paths.
   or `take` position reads zero.
 - Integer and boolean arrays have no derivative. Cast to a float dtype
   before differentiating.
-- Eager operations on a GPU set minted without kernels raise. Compile with
-  `Rune.jit`, use the host, or mint the set with `nx.cuda` kernels where the
-  architecture is supported. Do not place a model, state or key at
-  initialisation: place it at the jitted boundary instead, or host code can
-  no longer touch it.
-- `Nx.donate` is not a free win: a view or a second value over the memory
-  makes it shared, so the consumer allocates fresh memory instead of
-  writing in place, and a dead value raises naming its consumer.
+- Eager operations on a GPU set minted without `~kernels` raise. Compile with
+  `Rune.jit`, pass `~kernels` where supported (`nx.cuda`, `nx.amd`, `nx.metal`),
+  or run on the host. When targeting `Rune.jit`, do not place a model, state
+  or key at initialisation: place it at the jitted boundary instead.
+- `Nx.donate x` kills `x` immediately (`f (donate x)` loses `x` even if `f`
+  raises, and `add (donate x) x` raises). A view or second value over the
+  memory makes it shared, forcing fresh memory instead of in-place writes.
 
 ## References
 
@@ -345,6 +362,5 @@ should not appear in hot paths.
   maps, signatures.
 - `references/api.md` — function catalogue with signatures.
 
-These notes follow the Raven commit pinned in this repository; `nx.mli` under
-`_build/_private/default/.pkg/nx.dev-*/source/packages/nx/lib/` is the API
-that compiles here. The public docs may describe a different API.
+These notes follow the Raven repository (`packages/nx/lib/nx.mli`,
+`packages/nx/lib/devices.mli`, `packages/nx/lib/array/dtype.mli`).

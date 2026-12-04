@@ -6,8 +6,8 @@ directory with a `SKILL.md` and `references/`.
 | Skill | Loads when |
 | --- | --- |
 | [`raven-nx`](raven-nx/SKILL.md) | a task touches Nx arrays: shapes, dtypes, slicing, broadcasting, reductions, linear algebra, `Nx.Ptree` records, `Nx.Rng` keys, device sets and placement, donation, checks |
-| [`raven-rune`](raven-rune/SKILL.md) | a task differentiates, vectorizes, loops or compiles Nx code: `grad`, `value_and_grad`, `jvp`, `vjp`, `vmap`, `scan`, `iterate`, `switch`, `jit`, custom rules, `root`, `remat`, `Total`, `check_grads` |
-| [`raven-rig`](raven-rig/SKILL.md) | a task selects or opens a device, moves work to a GPU, adds a `-dev` flag, touches `Rig.Buffer`, `Rig.Submission` or `Rig.Image`, or explains a lost device or an eager-operation error on a GPU set |
+| [`raven-rune`](raven-rune/SKILL.md) | a task differentiates, vectorizes, loops or compiles Nx code: `grad`, `value_and_grad`, `jvp`, `vjp`, `vmap`, `scan`, `iterate`, `switch`, `jit`, custom rules, `root`, `remat`, `Total`, `Probe`, `check_grads` |
+| [`raven-rig`](raven-rig/SKILL.md) | a task selects or opens a device, moves work to a GPU, adds a `-dev` flag, uses `Rig_gpus`, touches `Rig.Buffer`, `Rig.Submission` or `Rig.Image`, or explains a lost device or an eager-operation error on a GPU set |
 | [`raven-hugin`](raven-hugin/SKILL.md) | a task plots data from Nx tensors: marks, channels and scales, axes and legends, colour schemes, facets, grids, themes, and paper-sized PNG, SVG or PDF output |
 | [`raven-munin`](raven-munin/SKILL.md) | a task starts, logs, resumes, sweeps or compares training runs: sessions, params, metrics, goals, steps, artifact versions and checkpoints, tags and notes, provenance and seeds, readings of the machine and its GPUs, the `munin` command or the dashboard |
 
@@ -49,11 +49,8 @@ When the Raven pin in `dune-project` moves, re-check the API sections against
 the new `nx.mli`, `rune.mli`, `rig.mli` and `hugin.mli`, and munin's
 `lib/*.mli` and `lib/sys/munin_sys.mli`, in `_build/_private/default/.pkg/`.
 
-The skills were written against the pins named here. `raven-nx`,
-`raven-rune`, `raven-rig` and `raven-hugin`: Raven `38f65aa` (11 November
-2026). `raven-munin`: Raven `76fdde9` (23 November 2026), re-checked
-against `c17412be`, the pin in `dune-project` today. The public docs at
-`raven-ml.dev` are built separately and can name a different or renamed API;
-the pinned `.mli` under `_build/_private/default/.pkg/` is what compiles in
-this checkout. The Rig skill states the main naming difference it turns on:
-the pinned `Rig.software` is the public docs' `Rig.memory_device`.
+The skills were updated against Raven `2d7e04450` (3 December 2026) in
+`../raven/` (and checked against `4b243d33b`, the pin in `dune-project` at
+that time). The public docs at `raven-ml.dev` are built separately and can
+name an older API; the `.mli` files in `../raven/packages/` and under
+`_build/_private/default/.pkg/` are what compiles.

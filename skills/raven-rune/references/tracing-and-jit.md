@@ -41,7 +41,8 @@ val footprint :
   ('a -> 'b, 'd) Ptree.fn -> ('a -> 'b) -> 'a -> (Rig.t * int) list
 ```
 
-Use it to plan memory for a compiled step whose shapes are fixed.
+Use it to plan memory for a compiled step whose shapes are fixed (`s` must
+have one argument; bundle multiple inputs into a pair or record).
 
 ## Stand-ins and what a traced function may do
 
@@ -86,15 +87,16 @@ Elements are not part of the key. Neither is whether an argument is donated.
 Consequences:
 
 - Two calls with the same shapes and dtypes share a program even when their
-  values differ. That is the point.
+  values differ.
 - A shape that changes between calls is a new key: a new trace and compile.
   Pad to a fixed shape, or bucket the shapes.
-- An integer in a structure that a `Walk.int` reports is part of the key. A
-  window or block size written as a plain OCaml `int` outside the structure
-  is captured at the trace and silently frozen.
+- An integer in a structure that a `Walk.int` (or `[@ptree.int]`) reports is
+  part of the key. A window or block size written as a plain OCaml `int`
+  outside the structure is captured at the trace and silently frozen.
 
 A call whose key is being traced waits for that trace, except on the tracing
-domain, where it traces again. Domains share programs.
+thread itself (or a fiber it resumes), where it traces again. Domains share
+programs.
 
 ## Life cycle of a compiled function
 
@@ -107,8 +109,9 @@ domain, where it traces again. Domains share programs.
    derivation, and compiles them as it does the key's.
 
 A variant is the layout of the arguments in memory (strides, offset phase
-from the last 16-byte boundary, donation) together with tolk's settings and
-its `DEBUG`. A view reads in place from a program compiled for its layout.
+from the last 16-byte boundary, donation) together with tolk's settings
+(`BEAM`, `JITBEAM`, `DEBUG >= 2`). A view reads in place from a program
+compiled for its layout.
 
 `?beam:n` searches each kernel for the fastest variant and times candidates
 on the device, which makes the first call much longer. `?parallel:n`
@@ -116,45 +119,53 @@ compiles on up to `n` domains. Both override the `BEAM`, `JITBEAM` and
 `PARALLEL` settings. A call inlined in an enclosing `jit` compiles as that
 one's program does.
 
-## Donation under `jit`
+## Polymorphic `jit` over device sets
 
-A call consumes the donated handles among its arguments, as one operation
-consumes its operands. The values they give up die once the call has checked
-its arguments; a later use raises naming the entry point. A result may take a
-donated argument's memory where dtype, element count and placement match, no
-check reads the argument, and the result either reads it at each element's
-own index or is the argument itself. A donated argument whose memory another
-value shares, or that is a view off 16 bytes or out of C order, lends nothing.
-
-The result's values are the same either way, so donation is a memory and
-bandwidth decision, not a numerical one. `Nx.Ptree.donate` donates every
-array of a structure in walk order.
-
-## Placement under `jit`
-
-A compiled call's results are fresh, at the placement eager computation gives
-them, except a result that takes a donated argument's memory. A jitted
-training step therefore returns its parameters and state on the device, and a
-recursive loop that threads them keeps them there.
-
-Initialise on the host. A GPU set minted without kernels has no eager
-kernels, so a model or optimizer state placed at initialisation cannot be
-touched by host code. Place model parameters, optimizer state, inputs,
-targets and keys at the boundary of the first jitted call:
+`Rune.jit` takes `'d` as a type parameter of `s`. If a helper builds a jitted
+step that closes over a device-typed value, OCaml generalises `'d` before the
+caller can pin it, or locks it to one set. Pass device-typed values as
+arguments to the jitted function, or store the compiled function in a record
+parameterised by `'d`:
 
 ```ocaml
-let params = Nx.Ptree.place (module Model.P) D.on params in
-let state = Nx.Ptree.place (module Optim.State) D.on state in
-let train_key = Nx.Rng.place D.on train_key in
+type 'd step = { run : 'd Nx.float32_t -> 'd Nx.float32_t }
 ```
 
-A value `f` captures on another device is copied there once per program, and
-the program holds the copy. That makes a captured host constant work, but it
-also hides the copy; explicit placement at the boundary keeps the cost visible
-and leaves the host value usable.
+## Donation under `jit`
 
-Host reads (`Nx.item`, `Nx.to_array`) wait on the set. Read the loss at the
-reporting interval, not every step.
+A call consumes the donated handles among its arguments (`Nx.donate` /
+`Nx.Ptree.donate`). Calling `Nx.donate x` ends `x` immediately; a later use
+of the handle raises naming `Rune.jit`. A result may take a donated
+argument's memory where dtype, element count and placement match, no check
+reads the argument, and the result reads it only at each element's own
+index (or is the argument itself, or reads no donated argument while nothing
+reads it). Over several devices, each piece on a device lends its memory
+to the result's piece on that device. A donated argument whose memory another
+value shares, or that is a view off 16 bytes or out of C order, lends nothing.
+
+A traced function reads a handle it captures as its arrays and consumes
+nothing; its memory is shared from then on.
+
+## Placement and multi-device compilation under `jit`
+
+A compiled call's results are fresh, at the placement eager computation gives
+them, except a result that takes a donated argument's memory.
+
+Over several devices of one set (cut with `Placement.split` or
+`Placement.mesh`, `Placement.on`, or per-device), `jit` compiles each device's
+windows into kernels compiled once per target architecture, moving windows
+only where eager computation moves them (`Nx` routing rules). A program
+that spans several machines (`Rig.host_of`) raises at the call.
+
+When targeting a GPU set minted without `~kernels`:
+
+- Initialise models, optimizer state, data and keys on the host and place
+  them at the boundary of the first jitted call (`Nx.place`,
+  `Nx.Ptree.place`, `Nx.Rng.place`).
+- A jitted training step returns its parameters and state on the device, and
+  a recursive loop threads them and keeps them there.
+- Host reads (`Nx.item`, `Nx.to_array`) wait on the set. Read the loss at the
+  reporting interval, not every step.
 
 ## Checks under `jit`
 
@@ -164,11 +175,7 @@ of the call, made as it returns:
 
 - on the host it raises at the call and the results are lost;
 - on another set the call returns its results and the failure raises at the
-  next wait on that set.
-
-That difference matters for a GPU loop: an `iterate` that fails eagerly
-raises at the call, but compiled it raises at the next `Nx.item` or `Nx.sync`.
-Add a wait at the end of a program whose checks you need to see.
+  next wait on that set (`Nx.sync`, `Nx.wait_checks`, or a host read).
 
 ## Evaluated programs
 
@@ -176,30 +183,33 @@ The compiler declines some programs and runs them as nx operations, giving
 eager's values. A program is evaluated when it holds:
 
 - a map's `lanes` or `lane_index`;
-- an emission that must be offered before a failing check on the host;
+- an emission whose check on the host must keep order before failing;
 - the tangents of a `custom_vjp`'s results;
 - an operation tolk does not lower;
-- a check whose flags lie on another set than the program's device;
-- no value, or an argument or result on another device than the program's, or
-  a value over several devices;
-- a device that computes nothing (`Rig.computes`), or something tolk cannot
-  compile.
+- a kernel its device cannot compute (`Tolk.Device.Uncomputable`, e.g.
+  `float64`/`complex128` on Metal, or host code where rig links none such
+  as `ppc64le`/`riscv64`);
+- a check whose flags lie on another set than the program's first argument/result;
+- a construct over several devices that multi-device compilation does not
+  lower (e.g. a `scan` over rows cut along axis 0, an `iterate` that stacks
+  its steps, a `Total` addition inside a loop step or branch over several
+  devices);
+- a device that computes nothing (`Rig.computes` is false).
 
 A declined program that runs a `callback` is split around it: each maximal
 stretch with no callback and no total addition becomes a compiled call of its
-own, and the callbacks and additions between them are evaluated. A loop, a
-switch, a `remat` or a custom rule whose function runs a callback is
-evaluated.
+own, and the callbacks and additions between them are evaluated.
 
-On a set without kernels, a stretch that holds values on several devices
-raises, because nx cannot compute it.
+On a set without kernels, a declined program or stretch raises
+`Invalid_argument` naming what the compiler declined. `Tolk_engine.compiles`
+reports beforehand whether a device's compiler runs on this machine.
 
 ## Debugging a retrace
 
-Set `RUNE_JIT_DEBUG` to a nonzero integer before rune initialises. Each
-retrace prints on standard error the first difference between its key and the
-latest call's key, and the first call to find its program or a variant
-declined prints why.
+Set `RUNE_JIT_DEBUG=1` before rune initialises. Each retrace prints on
+standard error the first difference between its key and the latest call's key,
+and the first call to find its program or a variant declined prints why
+(as well as moves between devices on multi-device sets).
 
 Other tools:
 
@@ -228,10 +238,12 @@ Typical causes of a retrace:
 ## Numerics
 
 A compiled call computes each nx function to the accuracy `rune.mli` states.
-A float result may differ from eager's within that bound. A float reduction,
-scan, contraction or scatter by `Add` combines terms in an order the compiler
-chooses, so its bits are not eager's. A move of elements, a cast, a
-comparison, an extreme and integer arithmetic are exact.
+A float reduction, scan, contraction or scatter by `Add` combines terms in an
+order the compiler chooses (splitting sums into blocks of 256 terms), so its
+bits may differ from eager's within the stated error bound. Moves of elements,
+casts, comparisons, extremes, integer/boolean arithmetic and elementary
+functions on faithful devices (CPU, NVIDIA GPUs) agree with eager within the
+bounds stated in `rune.mli`; Apple GPUs flush `float32` subnormals.
 
 For a numerical regression, compare compiled and eager results with a stated
 tolerance, not bit for bit. For a NaN, check shapes and dtypes first; a

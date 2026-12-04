@@ -66,8 +66,8 @@ resolved once and laid out at several sizes. Each stage takes `~prev` and
 returns it unchanged when its inputs are equal. Link `hugin` in dune; it
 re-exports the modules a figure uses.
 
-Defaults: 360 by 240 points, density 2 pixels per point, `Theme.default`
-(10 pt Inter, viridis, tableau10).
+Defaults: 360 by 240 points for `save`, 372 by 248 points for `pp`, density
+2 pixels per point, `Theme.default` (10 pt Inter, viridis, darkened tableau10).
 
 ## Quick start
 
@@ -230,9 +230,10 @@ rect ~x:(dim 1) ~y:(dim 0)
 ```
 
 A continuous scale takes `~scheme` (viridis by default); a band scale takes
-a palette (tableau10 by default). Use a sequential scheme for magnitudes, a
-diverging one only when a meaningful midpoint exists, and a qualitative
-palette for unordered categories.
+a palette (darkened tableau10 in `Theme.default`, `Scheme.tableau10` in
+`Theme.dark`). Use a sequential scheme for magnitudes, a diverging one only
+when a meaningful midpoint exists, and a qualitative palette for unordered
+categories.
 
 ## Composition
 
@@ -289,9 +290,12 @@ coordinate systems. Data problems are warnings: an out-of-range category
 code, a character no face has, a field that is not monotone. Nothing is
 substituted; the figure is still drawn.
 
-`Hugin.pp` renders SVG in a Quill notebook and prints a one-line summary
-elsewhere. Use `Drawing.warnings` or `save ~warn` to see warnings from all
-three stages.
+`Hugin.pp` renders SVG (both `Theme.default` and `Theme.dark`) in a Quill
+notebook and prints a summary (`Figure of line marks`, or the title) elsewhere;
+`Hugin.pp_with ?id ?size ()` sets a custom display id and size, and
+`Hugin.pp_summary` prints the summary without the display tag. `hugin.top`
+installs the right printer in toplevels and notebooks. Use `Drawing.warnings`
+or `save ~warn` to see warnings from all three stages.
 
 ## Pitfalls
 
@@ -336,5 +340,5 @@ three stages.
 - `references/scientific-recipes.md` — the figures the lab draws, with
   working code and the style choices behind them.
 
-The pinned sources and Hugin's own `doc/` and `examples/` are under
-`_build/_private/default/.pkg/hugin.dev-*/source/packages/hugin/`.
+The sources and Hugin's own `doc/` and `examples/` live in the Raven
+repository under `packages/hugin/`.

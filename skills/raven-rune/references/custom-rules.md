@@ -241,8 +241,9 @@ into the leading axis. Emissions offer primals, once per execution; a
 backward pass or a transpose offers nothing.
 
 `collect` returns the function's result or its exception with a backtrace,
-and the offers that reached it. Use it to log per-step values from inside a
-`jit` or a `scan` without changing the computation.
+and the offers that reached it (leaving arrays on their device sets unless
+lanes were held). Use it to log per-step values from inside a `jit` or a
+`scan` without changing the computation.
 
 ## `callback`
 

@@ -162,7 +162,7 @@ val v :
 | `accent` | the first colour of the palette |
 | `size` | `10.` points |
 | `fonts` | `[ Font.regular; Font.bold ]` |
-| `palette` | `Scheme.tableau10` |
+| `palette` | Tableau 10 darkened to read on white paper (3:1+ contrast) |
 | `scheme` | `Scheme.viridis` |
 | `locale` | `Locale.default` |
 
@@ -287,15 +287,17 @@ let pdf = Hugin_vg_pdf.render r in                     (* PDF bytes *)
 host. Pixels the picture paints nothing on have alpha 0. The SVG and PDF
 renderers return strings.
 
-### Notebooks
+### Notebooks and toplevels
 
 `Hugin.pp` formats a figure for a Quill notebook: it renders the figure as
-SVG and hands the document to the display protocol. Elsewhere the formatter
-prints one line, `hugin figure`, with a warning count if there are warnings.
-
-```ocaml
-let fig = Hugin.(line ~y:(num curves) ())
-```
+SVG (at 372 by 248 points, carrying both `Theme.default` and `Theme.dark` so
+it adapts to light and dark screens) and hands the document to the display
+protocol inside a `Format.String_tag`. Formatters that ignore tags print the
+summary line (`Figure of line marks`, or the figure's title, plus any warning
+count). `Hugin.pp_with ?id ?size ()` sets a display id (to update in place)
+and size; `Hugin.pp_summary` prints the summary without the tag. Linking or
+`#require`-ing `hugin.top` installs `Hugin.pp` in a notebook runner and
+`Hugin.pp_summary` in the plain `ocaml` toplevel.
 
 ## Views
 

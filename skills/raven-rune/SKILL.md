@@ -1,6 +1,6 @@
 ---
 name: raven-rune
-description: "Differentiate, vectorize, loop and compile Nx code with Rune in the Hennequin lab monorepo (murder). Use when a task needs Rune.grad/value_and_grad/jvp/vjp, Rune.scan/iterate, Rune.vmap, Rune.switch/cond, Rune.jit, custom_jvp/custom_vjp/custom_transpose, Rune.root, Rune.remat, Rune.Total, Rune.check_grads, or when debugging tracing errors such as 'the value is traced by Rune.jit', 'the function captures a value another transformation traces', or a jitted function that retraces every call. Triggers: Rune., jit, grad, vmap, scan, custom VJP, implicit differentiation, compiled training step."
+description: "Differentiate, vectorize, loop and compile Nx code with Rune in the Hennequin lab monorepo (murder). Use when a task needs Rune.grad/value_and_grad/jvp/vjp, Rune.scan/iterate, Rune.vmap, Rune.switch/cond, Rune.jit, custom_jvp/custom_vjp/custom_transpose, Rune.root, Rune.remat, Rune.Total, Rune.Probe, Rune.check_grads, or when debugging tracing errors such as 'the value is traced by Rune.jit', 'the function captures a value another transformation traces', or a jitted function that retraces every call. Triggers: Rune., jit, grad, vmap, scan, custom VJP, implicit differentiation, compiled training step."
 ---
 
 # Rune
@@ -10,15 +10,18 @@ special tensor type and no encoded parameter tree: a record is a record, and
 its `walk` says which fields are arrays.
 
 Read `references/entry-points.md` for signatures and contracts,
-`references/tracing-and-jit.md` for what traces and what does not, and
-`references/custom-rules.md` for custom derivatives.
+`references/tracing-and-jit.md` for what traces, `jit` keys/variants and
+multi-device compilation, and `references/custom-rules.md` for custom
+derivatives, `root`, `remat`, `Total`, `Probe` and `callback`.
 
 ## House rules
 
 - Bind a compiled function once. `Rune.jit s f` makes a compiled function and
   `Rune.jit s f x` applies it; written at each call it makes a new function
   and traces every call. Put it at a module's top level or in a `let` that
-  runs once.
+  runs once. To keep a jitted function polymorphic in device set `'d`, wrap it
+  in a record parameterised by `'d` (`type 'd step = { run : ... }`) and pass
+  device-typed values as arguments rather than capturing them.
 - Every transformation takes a structure (`Nx.Ptree.t`) for each value it
   reads and a signature (`Nx.Ptree.fn`) for each function. Use the lab's
   spelling: `Nx.Ptree.(inputs_ptree @-> returns Nx.Ptree.tensor)`.
@@ -34,10 +37,10 @@ Read `references/entry-points.md` for signatures and contracts,
 - Test a derivative against a finite difference with `Rune.check_grads`, and
   a custom transpose with `Rune.check_transpose`. Use `float64` parameters for
   reliable differences.
-- A GPU set minted without `~kernels` has no eager kernels. Initialise models,
-  optimizer state, data and keys on the host, and place them at the boundary
-  of the jitted function that consumes them; `nx.cuda` supplies kernels for
-  NVIDIA `sm_89`, but the lab's sets do not pass them. See `raven-rig`.
+- On a GPU set minted without `~kernels`, eager Nx operations (other than
+  creations) raise: initialise models, optimizer state, data and keys on the
+  host, and place them at the boundary of the jitted function that consumes
+  them. See `raven-rig`.
 
 ## The two families
 
@@ -108,11 +111,11 @@ no elements. That means:
 (* [k] is a key the step captures; step [i] draws from its own key. *)
 Rune.scan Nx.Ptree.tensor Nx.Ptree.tensor Nx.Ptree.tensor
   (fun x i ->
-     Nx.Rng.with_key (Nx.Rng.fold_in_tensor k (Nx.cast Nx.int64 i)) (fun () ->
+     Nx.Rng.with_key (Nx.Rng.fold_in_tensor k i) (fun () ->
          let x = Nx.add x (Nx.Rng.normal Nx.float32 [| 3 |]) in
          (x, x)))
   ~init:x0
-  (Nx.arange Nx.int32 0 n 1)
+  (Nx.arange Nx.int64 0 n 1)
 ```
 
 - A step's carry must keep the visits, dtypes and shapes it received. A
@@ -137,15 +140,17 @@ let step =
 ```
 
 - A call traces `f` into a program keyed by the arguments' dtype, shape,
-  placement, visits, the lane counts it asked about, total placements and
-  probe collects. Elements are not part of the key: two calls with the same
-  shapes share a program.
+  placement, visits, the lane counts of maps it asked about, total placements
+  and open probe collects. Elements are not part of the key: two calls with
+  the same shapes share a program.
 - The first call of a key traces; the first call that runs a program compiles
-  it for the call's layout and donation variant. Later calls run it.
+  it for the call's variant (strides, 16-byte phase, donation, search widths).
+  Later calls run it.
 - Results are fresh, at the placement eager computation gives them, except a
   result that takes a donated argument's memory.
-- A call consumes donated handles among its arguments. The donor dies after
-  the call checks its arguments. Do not use a donated value afterwards.
+- A call consumes donated handles among its arguments (`Nx.donate` /
+  `Nx.Ptree.donate`). The donor already ended at `Nx.donate`; a later use of
+  a handle raises naming the entry point.
 - Checks (`Nx.check`, a sampler's parameter domain, an `iterate` past `max`,
   a `switch` index out of range) are computed with the program. On the host
   they raise at the call; on another set they raise at the next wait on that
@@ -153,20 +158,21 @@ let step =
 - `~beam:n` searches each kernel for the fastest variant, `~parallel:n`
   compiles on up to `n` domains. Both make the first call much longer. Leave
   them off unless you are tuning a reused program.
-- A jitted call inside another `jit` compiles as the outer program does.
-- `RUNE_JIT_DEBUG=1` prints the first key difference on a retrace, and why
-  a program or variant was declined.
+- A jitted call inside another `jit` is inlined into the outer program.
+- `RUNE_JIT_DEBUG=1` prints the first key difference on a retrace, moves
+  between devices, and why a program or variant was declined.
+- `Rune.footprint s f x` gives the bytes allocated per device and the host for
+  the first call of `jit s f x` without running it.
 
 ### Where values live
 
-A compiled call's results lie where eager computation places them. A GPU set
-minted without `~kernels` has no eager kernels, so initialise on the host and
-cross to the device at the jitted boundary: place model parameters and
-optimizer state just before the first call of a recursive training loop, and
-the loop's jitted step returns them on the device and keeps them there.
-Place a key with `Nx.Rng.place D.on k` at the same boundary, not when it is
-created. Reading a device value with `Nx.item` waits; do it at the reporting
-interval.
+A compiled call's results lie where eager computation places them. When a
+GPU set is minted without `~kernels`, initialise on the host and cross to the
+device at the jitted boundary: place model parameters and optimizer state just
+before the first call of a recursive training loop, and the loop's jitted step
+returns them on the device and keeps them there. Place a key with
+`Nx.Rng.place D.on k` at that same boundary, not when it is created. Reading
+a device value with `Nx.item` waits; do it at the reporting interval.
 
 ```ocaml
 (* Host: build and initialise. *)
@@ -237,8 +243,8 @@ Rune.custom_jvp
 
 ## Totals and probes
 
-`Rune.Total` is a write-only sum: code anywhere inside a function adds to it,
-and the caller reads it when the function returns. `Rune.Probe` collects
+`Rune.Total` is a write-only sum: code anywhere inside a function adds to
+it, and the caller reads it when the function returns. `Rune.Probe` collects
 values emitted inside a function, one row per execution. Use them for
 diagnostics and for accumulating a quantity without threading it through a
 carry.
@@ -278,11 +284,9 @@ raises where it is made.
 ## References
 
 - `references/entry-points.md` — signatures, semantics, error cases.
-- `references/tracing-and-jit.md` — keys, donation, checks, staging,
-  retracing, debugging.
+- `references/tracing-and-jit.md` — keys, variants, donation, checks,
+  multi-device compilation, retracing, debugging.
 - `references/custom-rules.md` — custom JVP/VJP/transpose, `root`, `remat`,
   totals, probes, callbacks.
 
-These notes follow the Raven commit pinned in this repository; `rune.mli`
-under `_build/_private/default/.pkg/rune.dev-*/source/packages/rune/lib/` is
-the API that compiles here. The public docs may describe a different API.
+These notes follow the Raven repository (`packages/rune/lib/rune.mli`).
