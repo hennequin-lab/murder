@@ -75,14 +75,9 @@ let objective params key =
   let y' = Model.forward params x in
   Sofo.mse ~target:y y'
 
-(* The sketch compiles for the device the parameters are placed on; the
-   keys are host values that join them on each call. *)
-let sketch_step =
-  Sofo.Optim.sketch_jit ~k:n_tangents placement Model.ptree Rng.ptree objective
-
-(* The parameter step is compiled too, and held: building it inside the loop
-   would compile it again on every iteration. *)
-let update_step = Sofo.Optim.update_jit placement Model.ptree
+(* Build the compiled SOFO step once; it compiles on first call and replays
+   on every iteration. *)
+let step = Sofo.Optim.step_jit ~k:n_tangents Model.ptree Rng.ptree objective
 
 (* Two streams from one root: the subspace and the data. *)
 let root = Rng.key 1985
@@ -97,9 +92,8 @@ let rec loop ~i (params : _ Model.P.t) (state : Sofo.Optim.state) =
        sketch's directions hang off `dirs_key`, so no batch is ever a
        direction the sketch already spent. *)
     let aux = Rng.place placement (Rng.fold_in data_key state.step) in
-    let out = sketch_step ~key:state.key ~aux params in
-    let params, state = update_step ~lr ~damping state params out in
-    let loss = item [] out.loss in
+    let params, state, sk = step ~lr ~damping ~aux state params in
+    let loss = item [] sk.loss in
     Stdio.printf "[%05i] loss = %.6f\n%!" i loss;
     loop ~i:(i + 1) params state)
 

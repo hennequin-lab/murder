@@ -412,6 +412,12 @@ changes do not need an entry.
 
 ### sofo
 
+- Normalised the compiled optimizer API and sped up `k = 512` whitening: added
+  `Optim.step_jit` (single compiled loop step returning `('p, 'd) sketch`),
+  removed `Optim.update` and the redundant `placement` argument on
+  `sketch_jit`/`update_jit`, and replaced Newton–Schulz (`step_info.q`, `?q`)
+  with eager Cholesky whitening (`Nx.cholesky` + `Nx.solve_triangular`) inside
+  `Optim.coordinates`.
 - The compiled sketch whitens the drawn basis. `Optim.sketch_jit` returns
   `q = (ΘᵀΘ)^{-1/2}` in its `step_info`, computed inside the program by
   Newton–Schulz — matmuls of order `k`, no factorization — and

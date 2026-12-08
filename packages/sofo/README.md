@@ -23,23 +23,17 @@ The library splits along what can be compiled:
   `Sofo.softmax_ce`); a mark is a unit-result `Rune.custom_jvp` whose rule
   gathers the prediction's lanes with `Rune.lanes` and adds the block `YᵀHY` to
   a `Rune.Total` the sketch driver collects. The result is the loss, the
-  gradient sketch `C = Θᵀ∇c`, `G̃`, the sampled directions `Θ`, and the
-  whitening `Q = (ΘᵀΘ)^{-1/2}` — computed in the program by Newton–Schulz, so
-  the solve that follows factors nothing but the sketched GGN. This half
+  gradient sketch `C = Θᵀ∇c`, `G̃`, and the sampled directions `Θ`. This half
   differentiates, and it jits (`Sofo.Optim.sketch_jit`).
 - **Updating** (`Sofo.Optim`) — Algorithm 1's damped subspace solve
-  `θ ← θ − η·Θ·U(S + γI)⁻¹UᵀC`, and the shift. The solve needs the
-  eigendecomposition of the whitened `G̃` — the one factorization left. That compiles — `Nx.eigh` is lowered
-  to Jacobi rotations and `Rune.jit` traces it — but the eager kernel is the
-  fast one: every backend (`nx.cpu`, `nx.cuda`, `nx.amd`) carries a blocked
-  routine — LAPACK's on the host, and on a GPU Jacobi only up to order 32,
-  bidiagonalization and QR past it — and it replays three to six times faster
-  than the compiled program. So the solve runs eagerly at O(k³) — the cheap
-  part, 1.6 ms at `k = 128` on the host, against a model with P ≫ k parameters
-  — where the sketch ran, and only `k`-sized numbers cross to the host when
-  that set computes with no kernels (see
-  [`doc/jit-solve.md`](doc/jit-solve.md)). The shift compiles, and runs where
-  the parameters live.
+  `θ ← θ − η·Θ·Qᵀ U(S + γI)⁻¹Uᵀ Q C`, and the shift. Whitening (`Q = L⁻¹` via
+  `Nx.cholesky` + `Nx.solve_triangular`) and the `k×k` eigendecomposition
+  (`Nx.eigh`) run eagerly — on the parameters' device when the device set has
+  eager kernels (`nx.cpu`, `nx.cuda`, `nx.amd`), or on the host otherwise —
+  instead of lowering to Jacobi rotations under `Rune.jit` (see
+  [`doc/jit-solve.md`](doc/jit-solve.md)). The parameter shift compiles and runs
+  where the parameters live. `Sofo.Optim.step_jit` wraps the whole compiled loop
+  step behind one call.
 
 A loss is ordinary OCaml either way. Inside a sketch, `Sofo.observe` is a
 `custom_jvp` that only the sketch's total intercepts; under every other Rune
@@ -139,14 +133,9 @@ let objective params key =
   let y' = Model.forward params x in
   Sofo.mse ~target:y y'
 
-(* The sketch compiles for the device the parameters are placed on; the
-   keys are host values that join them on each call. *)
-let sketch_step =
-  Sofo.Optim.sketch_jit ~k:n_tangents placement Model.ptree Rng.ptree objective
-
-(* The parameter step is compiled too, and held: building it inside the loop
-   would compile it again on every iteration. *)
-let update_step = Sofo.Optim.update_jit placement Model.ptree
+(* Build the compiled SOFO step once; it compiles on first call and replays
+   on every iteration. *)
+let step = Sofo.Optim.step_jit ~k:n_tangents Model.ptree Rng.ptree objective
 
 (* Two streams from one root: the subspace and the data. *)
 let root = Rng.key 1985
@@ -161,9 +150,8 @@ let rec loop ~i (params : _ Model.P.t) (state : Sofo.Optim.state) =
        sketch's directions hang off `dirs_key`, so no batch is ever a
        direction the sketch already spent. *)
     let aux = Rng.place placement (Rng.fold_in data_key state.step) in
-    let out = sketch_step ~key:state.key ~aux params in
-    let params, state = update_step ~lr ~damping state params out in
-    let loss = item [] out.loss in
+    let params, state, sk = step ~lr ~damping ~aux state params in
+    let loss = item [] sk.loss in
     Stdio.printf "[%05i] loss = %.6f\n%!" i loss;
     loop ~i:(i + 1) params state)
 
@@ -200,44 +188,39 @@ How to read it:
    a direction are never the same draw. The library keeps the direction lanes
    one fold below the key it is given for the same reason: a caller's own key
    derived from the state's cannot coincide with a lane.
-4. **The sketching half is compiled once.** `Sofo.Optim.sketch_jit
-   ~k placement Model.ptree Rng.ptree objective` builds the whole
-   `(key, aux, params)` computation under `Rune.jit` and returns the function
-   to call: the first call traces and compiles, every later one replays. The directions Θ are drawn
-   _inside_ it, from the key input, so replaying it each step samples a fresh
-   128-dimensional subspace without retracing.
-5. **The loop replays, solves, steps.** One compiled call produces the loss, `C`,
-   `G̃`, the Gram ΘᵀΘ and Θ; `Sofo.Optim.update_jit` solves eagerly from those
-   numbers — by the backend where they lie: the example mints its set with
-   `nx.cuda`/`nx.amd` kernels for a GPU they compute on, and without kernels
-   for one they do not, which brings the k-sized matrices back to the host —
-   shifts the parameters in a compiled step where they live, and advances the
-   direction stream with the parameters, so the next iteration cannot reuse the
-   subspace it just measured. The step is built once, outside the loop:
-   `Rune.jit` caches per closure, so `Sofo.Optim.update` — which builds one per
-   call — would compile it again every iteration. The parameters are placed on
-   the device `-dev` names (`Nx.Ptree.place`), and everything that touches them
-   is compiled for it. `damping = \`Absolute 0.`
-   and `lr = 0.1` make it a scaled Newton step inside the subspace.
+4. **The compiled loop is built once.** `Sofo.Optim.step_jit
+   ~k Model.ptree Rng.ptree objective` compiles the sketching half and the
+   parameter shift under `Rune.jit` (inference of device placement comes from
+   `params`): the first call traces and compiles, every later one replays. The
+   directions Θ are drawn _inside_ the sketch from the key input, so replaying
+   each step samples a fresh 128-dimensional subspace without retracing.
+5. **The loop replays, solves eagerly, shifts.** Each call sketches, runs the
+   `k×k` Cholesky whitening and `Nx.eigh` solve eagerly (on the device when
+   `Nx.Devices.has_kernels` holds, or on the host otherwise), shifts the
+   parameters in a compiled step on the device, and advances the direction
+   stream with the parameters so the next iteration cannot reuse the subspace
+   it just measured. `damping = \`Absolute 0.` and `lr = 0.1` make it a scaled
+   Newton step inside the subspace.
 
 ## API at a glance
 
-| What you want                                    | Entry point                                                                                          |
-| ------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| Draw a subspace Θ                                 | `Sofo.Optim.directions structure ?key ?custom ~k params`                                             |
-| Turn a list of custom tangents into Θ             | `Sofo.Optim.tangents structure ts`, for the `?custom` of `directions`, `step` and `sketch_jit`        |
-| Measure loss, `C`, `G̃` at `params`, eagerly       | `Sofo.sketch structure loss params dirs` → `('p, 'd) Sofo.sketch`                                    |
-| Compile the measurement for a training run        | `Sofo.Optim.sketch_jit ~k placement structure aux_structure loss` → `~key ~aux ?custom params`       |
-| One step on a compiled measurement                | `Sofo.Optim.update ~lr ?damping ?preconditioner placement structure state params out`                |
-| One step on an eager sketch                       | `Sofo.Optim.update_sketch structure ~lr ?damping ?preconditioner sk params`                          |
-| One complete eager iteration                      | `Sofo.Optim.step structure ~k ~lr ?custom state ~loss ~params`                                       |
-| The damped subspace solve alone                   | `Sofo.Optim.coordinates ?damping ?preconditioner ?gram ggn c`                                        |
-| Whiten the basis, apply coordinates               | `Sofo.Optim.gram`, `Sofo.Optim.apply`, `sk.apply`                                                    |
-| Describe a little loss's curvature                | `Curv.scale`, `Curv.diag`, `Curv.softmax_ce`, `Curv.hvp`                                             |
-| Mark a little loss by hand                        | `Sofo.observe ~y ~curv l`                                                                            |
-| Packaged little losses (value + observation)      | `Sofo.mse`, `Sofo.sse`, `Sofo.softmax_ce`                                                            |
-| Direction stream and iteration counter            | `Sofo.Optim.init`, `Sofo.Optim.next`                                                                 |
-| Damping and preconditioning policy                | `` `Relative_from_top`` (default), `` `Absolute``, `` `Relative_from_bottom``, `` `Inverse``, `` `Inverse_sqrt`` |
+| What you want                                    | Entry point                                                                                              |
+| ------------------------------------------------ | -------------------------------------------------------------------------------------------------------- |
+| Draw a subspace Θ                                | `Sofo.Optim.directions structure ?key ?custom ~k params`                                                 |
+| Turn a list of custom tangents into Θ            | `Sofo.Optim.tangents structure ts`, for `?custom`                                                        |
+| Measure loss, `C`, `G̃` at `params`, eagerly      | `Sofo.sketch structure loss params dirs` → `('p, 'd) Sofo.sketch`                                        |
+| Compiled SOFO step for a training loop           | `Sofo.Optim.step_jit ~k structure aux_structure loss` → `?lr ?damping ?preconditioner ?custom ~aux st p`  |
+| Compile only the sketch measurement              | `Sofo.Optim.sketch_jit ~k structure aux_structure loss` → `~key ~aux ?custom params`                     |
+| Compiled update on a `sketch_jit` measurement    | `Sofo.Optim.update_jit structure` → `?lr ?damping ?preconditioner state params out`                        |
+| One step on an eager sketch                      | `Sofo.Optim.update_sketch structure ~lr ?damping ?preconditioner sk params`                              |
+| One complete eager iteration                     | `Sofo.Optim.step structure ~k ~lr ?custom state ~loss ~params`                                           |
+| The damped subspace solve alone                  | `Sofo.Optim.coordinates ?damping ?preconditioner ?gram ggn c`                                            |
+| Whiten the basis, apply coordinates              | `Sofo.Optim.gram`, `Sofo.Optim.apply`, `sk.apply`                                                        |
+| Describe a little loss's curvature               | `Curv.scale`, `Curv.diag`, `Curv.softmax_ce`, `Curv.hvp`                                                 |
+| Mark a little loss by hand                       | `Sofo.observe ~y ~curv l`                                                                                |
+| Packaged little losses (value + observation)     | `Sofo.mse`, `Sofo.sse`, `Sofo.softmax_ce`                                                                |
+| Direction stream and iteration counter           | `Sofo.Optim.init`, `Sofo.Optim.next`                                                                     |
+| Damping and preconditioning policy               | `` `Relative_from_top`` (default), `` `Absolute``, `` `Relative_from_bottom``, `` `Inverse``, `` `Pseudoinverse``, `` `Inverse_sqrt`` |
 
 The API reference lives in [`lib/sofo.mli`](lib/sofo.mli), whose doc comments
 are the intended documentation.

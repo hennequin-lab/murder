@@ -221,45 +221,36 @@ val sketch
     update — and it is deliberately small: everything expensive or
     differentiable belongs to the sketch.
 
-    Two halves, split by what is worth compiling rather than by taste. The
-    sketching half is differentiable and jits ({!Optim.sketch_jit}); the update
-    needs the eigendecomposition of the sketched GGN, and that is the one thing
-    worth neither compiling nor copying. Raven compiles it — [Nx.eigh] is
-    lowered to Jacobi rotations — while every eager backend carries a blocked
-    routine: cyclic Jacobi at order 32 or less, bidiagonalization and QR past
-    it, LAPACK on the host. The eager kernel replays three to six times faster
-    than the compiled program at [k] from 32 to 128 (see [doc/jit-solve.md]),
-    so the solve runs eagerly at O(k³) — negligible beside a model with P ≫ k
-    parameters, the premise of the algorithm — where the sketch ran, and only
-    [k]-sized numbers move when that set computes with no kernels. A
-    deployment therefore compiles the sketch and the shift, and keeps the solve
-    outside them:
+    A training loop builds {!Optim.step_jit} once outside the loop and calls it
+    on each iteration:
 
     {[
-      (* build the compiled half once; it jits on first call *)
-      let sketch_step = Sofo.Optim.sketch_jit ~k Params.ptree Aux.ptree loss in
-
-      (* the loop: one replay, one eager solve, one compiled step *)
-      let params, state =
-        let out = sketch_step ~key:state.Sofo.Optim.key ~aux params in
-        Sofo.Optim.update ~lr ~damping Params.ptree state params out
+      let step = Sofo.Optim.step_jit ~k Params.ptree Aux.ptree loss in
+      let params, state, sk = step ~lr ~damping ~aux state params
     ]}
+
+    Internally, the sketching half and the final parameter shift compile under
+    [Rune.jit], while the [k×k] whitening (Cholesky) and eigendecomposition
+    ([Nx.eigh]) run eagerly in between — on the parameters' device when that
+    device set computes eagerly ({!Nx.Devices.has_kernels}), and on the host
+    otherwise (see [doc/jit-solve.md]). The user chooses neither backend nor
+    solver mode.
 
     The state is only the direction stream — a key carried as a tensor, so it
     rides the compiled step as an ordinary input leaf and one compilation
     serves the whole run — and an iteration counter. Directions are drawn
     inside the compiled step, from that key, so every replay starts from a fresh
-    random subspace without a retrace. {!Optim.update} takes that state and
-    returns its successor with the new parameters, so the stream and the
-    parameters advance together and a loop cannot replay the subspace it just
-    measured. {!Optim.update_sketch} is the same step for a sketch measured
-    eagerly, and {!Optim.val-step} is a complete eager iteration.
+    random subspace without a retrace. {!Optim.step_jit} and {!Optim.val-step}
+    consume that state and return its successor with the new parameters, so the
+    stream and the parameters advance together and a loop cannot replay the
+    subspace it just measured. Use {!Optim.sketch_jit} and {!Optim.update_jit}
+    separately when you need to inspect a sketch before choosing [lr] or
+    [damping], or {!Optim.val-step} for a single uncompiled iteration.
 
-    The third kind of input, [Aux], is the loss's own: the batch, a schedule
-    value, whatever the caller has that the parameters do not. It is not a
-    parameter — the sketch does not differentiate it and the update does not
-    move it — but it rides the same input tree, so a new batch is a new input
-    to a program already compiled. A loss that reads nothing but the
+    The [Aux] tree holds the loss's non-parameter inputs: the batch, a schedule
+    value, whatever the caller has that the parameters do not. It is not
+    differentiated and the update does not move it, so a new batch is a new
+    input to a program already compiled. A loss that reads nothing but the
     parameters writes its aux tree as [Nx.Ptree.unit] and is called with
     [~aux:()]. *)
 
@@ -278,9 +269,9 @@ module Optim : sig
 
   (** [next st] is the state of the iteration after [st]: the counter advances
       and the key becomes the subkey the counter indexes, so no two steps share
-      a direction draw. {!val-step} and {!update} advance the state themselves and
-      hand it back; this is for a loop that draws sketches without updating — a
-      first-order control, or a run that only measures. *)
+      a direction draw. {!val-step}, {!step_jit} and {!update_jit} advance the
+      state themselves and hand it back; this is for a loop that draws sketches
+      without updating — a first-order control, or a run that only measures. *)
   val next : state -> state
 
   (** {2 Directions} *)
@@ -411,29 +402,23 @@ module Optim : sig
       The solve is eager and O(k³), and it is the one place the library needs a
       factorization.
 
-      [gram] is the directions' Gram matrix ({!field-gram}), and it whitens the
-      problem first: [ggn ← Q ggn Qᵀ] and [c ← Q c] with [Q = (ΘᵀΘ)^{-1/2}],
-      before the damping and the inversion, and the result comes back through
-      [Qᵀ]. The solve is a statement about the subspace the directions span,
-      and it is basis-independent only once the basis is orthonormal — which is
-      also what makes the [s_max] and [s_min] that {!damping} is relative to
-      properties of the curvature rather than of the draw. Omit [gram] to solve
-      in the sketch's own basis, unconsidered directions and all.
-
-      [q] is that transform already computed, as {!sketch_jit} returns it in
-      {!field-q}. It is then used as is and [gram] is ignored, which is how the
-      compiled path solves without factoring the Gram: the sketch whitens, the
-      solve only inverts the whitened GGN. The two whitenings agree to the
-      residual the Newton–Schulz iteration is held to.
+      [gram] is the directions' Gram matrix ({!val-gram}), and it whitens the
+      problem first via Cholesky ([ΘᵀΘ = L Lᵀ], [Q = L⁻¹]):
+      [ggn ← Q ggn Qᵀ] and [c ← Q c] before the damping and the inversion, and
+      the result comes back through [Qᵀ]. The solve is a statement about the
+      subspace the directions span, and it is basis-independent only once the
+      basis is orthonormal — which is also what makes the [s_max] and [s_min]
+      that {!damping} is relative to properties of the curvature rather than of
+      the draw. Omit [gram] to solve in the sketch's own basis.
 
       {b Note.} It computes wherever its arguments lie, eagerly, and that is
       what the library wants: an eager backend's spectral routine is the fast
-      one — LAPACK on the host, a blocked bidiagonalization on a GPU — and the
-      same function traced under [Rune.jit] is a program of Jacobi rotations,
-      several times slower to replay (see [doc/jit-solve.md]). It takes
-      arguments on a set with kernels, {!Nx.Devices.has_kernels}; a GPU set
-      minted without them computes only under the compiler, so {!update_jit}
-      brings the [k]-sized numbers to the host first and solves there.
+      one — LAPACK on the host, blocked routines on a GPU — whereas the same
+      function traced under [Rune.jit] lowers to Jacobi rotations, orders of
+      magnitude slower at [k = 512] (see [doc/jit-solve.md]). It takes
+      arguments on a set with kernels, {!Nx.Devices.has_kernels}; a device set
+      without them computes only under the compiler, so {!update_jit} and
+      {!step_jit} bring the [k]-sized numbers to the host first and solve there.
 
       Raises [Invalid_argument] for [`Relative_from_bottom] on a sketch whose
       smallest singular value is 0, and for a [gram] that is rank-deficient:
@@ -447,7 +432,6 @@ module Optim : sig
     :  ?damping:damping
     -> ?preconditioner:preconditioner
     -> ?gram:'d Nx.float64_t
-    -> ?q:'d Nx.float64_t
     -> 'd Nx.float64_t
     -> 'd Nx.float64_t
     -> 'd Nx.float64_t
@@ -460,10 +444,10 @@ module Optim : sig
 
       The solve is {!coordinates} with the sketch's own directions: the Gram of
       [sk.dirs] whitens it, so the damping is relative to the curvature of the
-      subspace and the parameter step is [Θ (Q z)] — the coordinates {!val-apply}
-      contracts are the whitened solve brought back to the drawn basis. Use
-      {!val-step} to draw the directions and sketch as well, and {!update} for the
-      state-threaded step on a {!sketch_jit} output. *)
+      subspace and the parameter step is [Θ (Qᵀ z)] — the coordinates
+      {!val-apply} contracts are the whitened solve brought back to the drawn
+      basis. Use {!val-step} to draw the directions and sketch as well, and
+      {!step_jit} for a compiled training loop. *)
   val update_sketch
     :  ('p, 'd) Nx.Ptree.t
     -> ?lr:float
@@ -475,13 +459,14 @@ module Optim : sig
 
   (** {2 One eager step} *)
 
-  (** [step structure ~k ~lr ?damping ?preconditioner ?custom st ~loss ~params] sketches [loss] at [params] along directions drawn from [st]'s
-      key, applies the update, and returns the new parameters, the next state
-      and the sketch — the loss, C and G̃, for logging. [structure] is the
-      parameter structure. [custom] is passed to {!val-directions}, as is the cap
-      on [k], so an eager loop may replace the custom set at every iteration.
-      One call is one training iteration, eager end to end; use {!sketch_jit}
-      with {!update} when the sketching half should be compiled. *)
+  (** [step structure ~k ~lr ?damping ?preconditioner ?custom st ~loss ~params]
+      sketches [loss] at [params] along directions drawn from [st]'s key,
+      applies the update, and returns the new parameters, the next state and the
+      sketch — the loss, C and G̃, for logging. [structure] is the parameter
+      structure. [custom] is passed to {!val-directions}, as is the cap on [k],
+      so an eager loop may replace the custom set at every iteration. One call
+      is one training iteration, eager end to end; use {!step_jit} for a
+      compiled training loop. *)
   val step
     :  ('p, 'd) Nx.Ptree.t
     -> k:int
@@ -494,69 +479,75 @@ module Optim : sig
     -> params:'p
     -> 'p * state * ('p, 'd) sketch
 
-  (** {2 The compiled half}
+  (** {2 The compiled loop}
 
-      {!sketch_jit} is the sketching computation as a pure function of
-      [(key, aux, custom, params)], compiled by [Rune.jit]. Build it once —
+      {!step_jit} builds a compiled SOFO step once outside a training loop:
 
       {[
-      let sketch_step = Sofo.Optim.sketch_jit ~k Params.ptree Aux.ptree loss
+      let step = Sofo.Optim.step_jit ~k Params.ptree Aux.ptree loss in
+      let params, state, sk = step ~lr ~damping ~aux state params
       ]}
 
-      — and every later call replays: the shapes of the inputs do not change
-      across a training run, the directions come from the key the caller
-      threads, the aux carries the new data, and [custom] carries the custom
-      tangents, so a fresh subspace, a new batch or a new custom set costs
-      nothing. What comes back is everything the update needs, the whitening
-      of the drawn basis included: the program computes [Q = (ΘᵀΘ)^{-1/2}] from
-      the Gram by Newton–Schulz, matmuls of order [k] and no factorization, so
-      the solve that follows factors nothing but the whitened GGN. The
-      iteration is held to a residual; a basis too ill-conditioned for it — a
-      dependent custom set, or [k] at the cap with a Gaussian draw — raises
-      rather than handing back a whitening it could not compute. *)
+      The sketching half ({!sketch_jit}) and the parameter shift compile under
+      [Rune.jit] once on first call and replay on every later iteration, while
+      the [k×k] whitening and eigendecomposition run eagerly in between — on the
+      parameters' device when {!Nx.Devices.has_kernels} holds, and on the host
+      otherwise.
+
+      When a loop needs to inspect [loss], [c], or [ggn] before choosing [lr] or
+      [damping], build {!sketch_jit} and {!update_jit} separately instead. *)
 
   type ('p, 'd) step_info =
     { loss : 'd Nx.float64_t (** The primal total, as a scalar. *)
     ; c : 'd Nx.float64_t (** C = Θᵀ∇c, shape [k]. *)
     ; ggn : 'd Nx.float64_t (** ΘᵀJᵀHJΘ, shape [k;k]. *)
-    ; gram : 'd Nx.float64_t (** ΘᵀΘ, shape [k;k]: {!field-gram} of [dirs]. *)
-    ; q : 'd Nx.float64_t
-      (** [Q = (ΘᵀΘ)^{-1/2}], shape [k;k]: the whitening transform, computed in
-          the program by Newton–Schulz (no factorization compiles cheaply).
-          {!coordinates} takes it as [q] and whitens [ggn] and [c] with it. *)
+    ; gram : 'd Nx.float64_t (** ΘᵀΘ, shape [k;k]: {!val-gram} of [dirs]. *)
     ; dirs : 'p (** Θ, the directions the sketch was measured along. *)
     }
 
-  (** [sketch_jit ~k structure aux_structure loss] draws Θ from [key],
-      sketches [loss] at [params] with [aux], and returns the numbers together
-      with the directions. It is the whole computation — [Rune.jit] over the
-      key, the aux, the custom tangents and the parameters — so the function
-      it returns compiles on its first call, replays on every later one, and
-      is pure and differentiable in nothing. Each call places the parameters,
-      the aux and the custom tangents at [placement], and [key], a host key,
-      whole on its devices.
+  (** [step_jit ?beam ?parallel ~k structure aux_structure loss] is a compiled
+      SOFO step function that takes [?lr] (default [1.0]), [?damping],
+      [?preconditioner], [?custom], [~aux], [state], and [params], and returns
+      [(params', state', sketch)].
 
-      [loss] takes the parameters and the aux, in that order. It is the same
-      function the eager entry points take, closed over its aux —
-      [Sofo.sketch structure (fun params -> loss params aux) params dirs] for a
-      caller's own directions, and likewise {!val-step}'s [~loss] — so one
-      objective serves the compiled half and the eager one.
+      The device placement is inferred from [params], which must carry at least
+      one tensor leaf. [loss] takes [params] and [aux], in that order. *)
+  val step_jit
+    :  ?beam:int
+    -> ?parallel:int
+    -> k:int
+    -> ('p, 'd) Nx.Ptree.t
+    -> ('aux, 'd) Nx.Ptree.t
+    -> ('p -> 'aux -> ('a, 'b, 'd) Nx.t)
+    -> ?lr:float
+    -> ?damping:damping
+    -> ?preconditioner:preconditioner
+    -> ?custom:'p
+    -> aux:'aux
+    -> state
+    -> 'p
+    -> 'p * state * ('p, 'd) sketch
 
-      The returned function takes [custom] as an optional input, not as a
-      value captured when {!sketch_jit} is built. Its compiled signature
-      carries [Nx.Ptree.option structure], so [custom] may change between
-      calls: [None] draws all [k] lanes randomly, and [Some dirs] puts the
-      [m] lanes of [dirs] first and completes them with [k - m] random ones.
-      Changing only the values of a [Some] set with the same lane count and
-      leaf shapes replays the compiled program; switching [None]/[Some] or
-      changing [m] traces a new program once, because the option's presence
-      and the custom leaves' shapes are part of [Rune.jit]'s key. [k] is
-      capped at the number of float parameters, as {!val-directions} describes. *)
+  (** [sketch_jit ?beam ?parallel ~k structure aux_structure loss] draws Θ from
+      [key], sketches [loss] at [params] with [aux], and returns the
+      measurements together with the directions and their Gram matrix. It
+      compiles under [Rune.jit] on its first call and replays on every later
+      one.
+
+      [loss] takes the parameters and the aux, in that order. The device
+      placement for [key] is inferred from [params], and [aux] and [custom] are
+      expected to lie on the same device set.
+
+      The returned function takes [custom] as an optional input, whose
+      signature carries [Nx.Ptree.option structure] so [custom] may change
+      between calls. Changing only the values of a [Some] set with the same
+      lane count and leaf shapes replays the compiled program; switching
+      [None]/[Some] or changing [m] traces a new program once. [k] is capped at
+      the number of float parameters, as {!val-directions} describes. *)
   val sketch_jit
     :  ?beam:int
     -> ?parallel:int
     -> k:int
-    -> 'd Nx.Placement.t
     -> ('p, 'd) Nx.Ptree.t
     -> ('aux, 'd) Nx.Ptree.t
     -> ('p -> 'aux -> ('a, 'b, 'd) Nx.t)
@@ -566,75 +557,17 @@ module Optim : sig
     -> 'p
     -> ('p, 'd) step_info
 
-  (** [update ?beam ?parallel ?lr ?damping ?preconditioner st params out] is
-      one SOFO step on a compiled sketch: [θ ← θ − η·Θ U (S + γ·I)⁻¹ Vᵀ C]
-      from the output [out] sketched at [params], together with [st]'s
-      successor. [lr] defaults to [1.0], which together with no damping is the
-      exact Newton step inside the sketched subspace.
+  (** [update_jit ?beam ?parallel structure] builds the compiled parameter
+      shift once and returns a function that whitens [out.gram] by Cholesky,
+      solves the whitened [out.ggn] eagerly, applies the compiled shift to
+      [params], and advances [state].
 
-      [st] is the state whose key produced [out] — the one the compiled step
-      consumed — so a call advances the parameters and the direction stream
-      together and the next iteration is guaranteed a fresh subspace. Pass
-      the state the sketch was drawn from, and thread the one you get back:
-
-      {[
-        let params, state = Sofo.Optim.update ~lr ~damping p state params out in
-      ]}
-
-      The step on the parameters is compiled and runs where [params] and
-      [out.dirs] live, so parameters placed on a GPU stay there. The solve is
-      eager, and runs there too when the placement's set computes eagerly —
-      [Nx.Devices.has_kernels], which a GPU set minted with
-      [~kernels:(module Nx_cuda)] or [(module Nx_amd)] does — using that
-      backend's spectral kernel. A set minted without kernels brings [out]'s
-      three [k]-sized matrices back to the host for it, three small tensors
-      down and [k] numbers up; [doc/jit-solve.md] says why the solve is eager
-      rather than compiled with the rest.
-
-      {!update_sketch} is the same step for a sketch measured eagerly, which
-      threads no state. This one compiles the parameter step on every call, so
-      a loop should hold {!update_jit} instead.
-
-      [beam] and [parallel] are the kernel search's width and its thread
-      count, as {!sketch_jit} takes them; both are inherited from the runtime's
-      settings when omitted. *)
-  val update
-    :  ?beam:int
-    -> ?parallel:int
-    -> ?lr:float
-    -> ?damping:damping
-    -> ?preconditioner:preconditioner
-    -> 'd Nx.Placement.t
-    -> ('p, 'd) Nx.Ptree.t
-    -> state
-    -> 'p
-    -> ('p, 'd) step_info
-    -> 'p * state
-
-  (** [update_jit ?beam ?parallel placement structure] is {!update} with the
-      compiled parameter step built once, outside the call:
-
-      {[
-      let update = Sofo.Optim.update_jit Params.ptree in
-      let params, state = update ~lr ~damping state params out in
-      ]}
-
-      [Rune.jit] keeps its program per closure — each [Rune.jit] call builds a
-      fresh [Jit.create], and that is what caches the compiled program — so a
-      step built inside {!update} compiles again, kernel search included, on
-      every iteration of a training loop. Build this once and hold it: the
-      shapes of [params], [dirs] and [z] do not change across a run, so every
-      iteration replays one program.
-
-      The eager solve is outside the program and follows [placement]'s set, as
-      {!update} describes: on a GPU set minted with kernels it runs on the GPU,
-      and on a set that computes only under the compiler the [k]-sized
-      matrices come back to the host. Which of the two a run does is fixed when
-      this is built, so it costs one test per build, not one per step. *)
+      [Rune.jit] keeps its program per closure, so build this once outside the
+      training loop. The eager solve runs on [params]'s device set when
+      {!Nx.Devices.has_kernels} holds, and on the host otherwise. *)
   val update_jit
     :  ?beam:int
     -> ?parallel:int
-    -> 'd Nx.Placement.t
     -> ('p, 'd) Nx.Ptree.t
     -> ?lr:float
     -> ?damping:damping

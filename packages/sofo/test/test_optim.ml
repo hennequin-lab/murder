@@ -629,7 +629,7 @@ let loss_c p () = loss p
 
 (* [Sofo.Optim.sketch_jit] compiles the whole (key, aux, params) computation
    with [Rune.jit] and hands back the function to call. *)
-let sketch_step = Sofo.Optim.sketch_jit ~k Nx.Host.on params_ptree Nx.Ptree.unit loss_c
+let sketch_step = Sofo.Optim.sketch_jit ~k params_ptree Nx.Ptree.unit loss_c
 
 let test_compiled_sketch_matches_the_eager_one () =
   let p = params () in
@@ -644,16 +644,8 @@ let test_compiled_sketch_matches_the_eager_one () =
   (* and with damping, the update is the same map; it also advances the state
      it was given, so the next step's sketch cannot reuse this one's subspace *)
   let st = Sofo.Optim.init ~key () in
-  let a, st' =
-    Sofo.Optim.update
-      ~lr:0.5
-      ~damping:(`Relative_from_top 1e-3)
-      Nx.Host.on
-      params_ptree
-      st
-      p
-      out
-  in
+  let update_step = Sofo.Optim.update_jit params_ptree in
+  let a, st' = update_step ~lr:0.5 ~damping:(`Relative_from_top 1e-3) st p out in
   equal ~msg:"the compiled update advances the state" int 1 st'.Sofo.Optim.step;
   is_true ~msg:"and the stream with it" (key0 st'.Sofo.Optim.key <> key0 st.Sofo.Optim.key);
   let b =
@@ -682,7 +674,7 @@ let loss_of_a_prediction_curvature p =
 
 let test_compiled_sketch_with_a_prediction_curvature () =
   let step =
-    Sofo.Optim.sketch_jit ~k Nx.Host.on params_ptree Nx.Ptree.unit (fun p () ->
+    Sofo.Optim.sketch_jit ~k params_ptree Nx.Ptree.unit (fun p () ->
       loss_of_a_prediction_curvature p)
   in
   let p = params () in
@@ -695,40 +687,37 @@ let test_compiled_sketch_with_a_prediction_curvature () =
     (to_array out.ggn)
     sk.ggn
 
-let test_compiled_whitening_is_the_inverse_sqrt () =
-  (* [sketch_jit] returns Q = (ΘΘᵀ)^{-1/2}, computed in the program by
-     Newton–Schulz, so the eager solve has nothing left to factor but the GGN.
-     Two things follow: Q whitens the Gram it came with, and the solve that
-     takes it as [q] gives the coordinates the solve that whitens the Gram
-     itself gives. *)
+let test_cholesky_whitening_matches_eigh () =
+  (* Cholesky whitening [Q = L⁻¹] differs from symmetric [Z^{-1/2}] only by an
+     orthogonal rotation, so [coordinates ~gram] produces the exact same
+     unwhitened coordinates [z] as solving in the [Z^{-1/2}] basis. *)
   let p = params () in
-  let step = Sofo.Optim.sketch_jit ~k:6 Nx.Host.on params_ptree Nx.Ptree.unit loss_c in
+  let step = Sofo.Optim.sketch_jit ~k:6 params_ptree Nx.Ptree.unit loss_c in
   let out = step ~key ~aux:() p in
   let k = (Nx.shape out.c).(0) in
-  check_arr
-    ~eps:1e-12
-    ~msg:"Q whitens the Gram it came with"
-    (to_array (eye_at (Nx.beside out.gram) float64 k))
-    Infix.(out.q *@ (out.gram *@ out.q));
   let c =
     create f64 [| k |] (Array.init k (fun i -> if i mod 2 = 0 then 1.0 else -0.5))
   in
-  let via_q = Sofo.Optim.coordinates ~damping:(`Absolute 0.1) ~q:out.q out.ggn c in
-  let via_gram =
+  let via_chol =
     Sofo.Optim.coordinates ~damping:(`Absolute 0.1) ~gram:out.gram out.ggn c
   in
-  check_arr
-    ~eps:1e-9
-    ~msg:"the sketch's whitening is the solve's"
-    (to_array via_gram)
-    via_q
+  let via_eigh =
+    let w, u = eigh float64 out.gram in
+    let q = Infix.(u * reshape [| 1; k |] (rsqrt (abs w)) *@ transpose u) in
+    let zw =
+      Sofo.Optim.coordinates
+        ~damping:(`Absolute 0.1)
+        Infix.(q *@ (out.ggn *@ transpose q))
+        Infix.(q *@ c)
+    in
+    Infix.(transpose q *@ zw)
+  in
+  check_arr ~eps:1e-9 ~msg:"Cholesky whitening matches eigh" (to_array via_eigh) via_chol
 
 let test_compiled_whitening_refuses_a_dependent_custom_set () =
   (* Two custom tangents that are the same direction span one dimension
-     between them, so the Gram has no inverse square root. The Newton–Schulz
-     residual says so rather than handing back a whitening it could not
-     compute — the same refusal the eigendecomposition makes in the eager
-     path. *)
+     between them, so the Gram has no positive-definite Cholesky factor and
+     the update raises rather than returning NaNs. *)
   let p = params () in
   let t =
     { w = full f64 [| d; o |] 1.0
@@ -737,22 +726,21 @@ let test_compiled_whitening_refuses_a_dependent_custom_set () =
     }
   in
   let custom = Sofo.Optim.tangents params_ptree [ t; t ] in
-  let step = Sofo.Optim.sketch_jit ~k:4 Nx.Host.on params_ptree Nx.Ptree.unit loss_c in
-  raises_match Exn.invalid_arg (fun () -> ignore (step ~key ~aux:() ~custom p))
+  let step = Sofo.Optim.step_jit ~k:4 params_ptree Nx.Ptree.unit loss_c in
+  let st = Sofo.Optim.init ~key () in
+  raises_match Exn.invalid_arg (fun () -> ignore (step ~lr:0.1 ~custom ~aux:() st p))
 
 let test_compiled_k_is_capped () =
   let p = params () in
   let capacity = (d * o) + d in
   let requested = 2 * capacity in
-  let step =
-    Sofo.Optim.sketch_jit ~k:requested Nx.Host.on params_ptree Nx.Ptree.unit loss_c
-  in
+  let step = Sofo.Optim.sketch_jit ~k:requested params_ptree Nx.Ptree.unit loss_c in
+  let update_step = Sofo.Optim.update_jit params_ptree in
   let out = step ~key ~aux:() p in
   equal ~msg:"C is capped" int capacity (Nx.shape out.c).(0);
   equal ~msg:"the Gram is capped" int capacity (Nx.shape out.gram).(0);
   equal ~msg:"the directions are capped" int capacity (Nx.shape out.dirs.w).(0);
-  ignore
-    (Sofo.Optim.update ~lr:0.1 Nx.Host.on params_ptree (Sofo.Optim.init ~key ()) p out)
+  ignore (update_step ~lr:0.1 (Sofo.Optim.init ~key ()) p out)
 
 let test_step_uses_custom () =
   let p = params () in
@@ -810,7 +798,7 @@ let test_compiled_custom_is_an_input () =
      new custom set when it is called with one. *)
   let p = params () in
   let k = 4 in
-  let step = Sofo.Optim.sketch_jit ~k Nx.Host.on params_ptree Nx.Ptree.unit loss_c in
+  let step = Sofo.Optim.sketch_jit ~k params_ptree Nx.Ptree.unit loss_c in
   let first = Sofo.Optim.tangents params_ptree (custom_tangents ()) in
   let second =
     Sofo.Optim.tangents
@@ -851,25 +839,21 @@ let test_compiled_custom_matches_eager () =
   check_arr ~eps:1e-12 ~msg:"Θ" (to_array dirs.w) out.dirs.w
 
 let test_compiled_loop_trains () =
-  (* The deployment end to end: one jitted sketch, one compiled parameter step,
-     eager solves, a decreasing loss, and a state that never needs to leave the
-     host. Both compiled halves are built outside the loop, as a training run
-     does, so the loop replays programs instead of compiling them. *)
+  (* The deployment end to end: one [step_jit] built outside the loop,
+     replaying the sketch and shift while solving the k×k system eagerly. *)
   let p = params () in
   let k = 8 in
-  let step = Sofo.Optim.sketch_jit ~k Nx.Host.on params_ptree Nx.Ptree.unit loss_c in
-  let update_step = Sofo.Optim.update_jit Nx.Host.on params_ptree in
+  let step = Sofo.Optim.step_jit ~k params_ptree Nx.Ptree.unit loss_c in
   let st = Sofo.Optim.init ~key () in
   let rec go p st i prev best first =
     if i = 0
     then best, first
     else (
-      let out = step ~key:st.Sofo.Optim.key ~aux:() p in
-      let l = item [] out.loss in
+      let p, st, sk = step ~lr:1.0 ~damping:(`Absolute 0.0) ~aux:() st p in
+      let l = item [] sk.loss in
       is_true
         ~msg:(Printf.sprintf "step %d decreases the loss (%.8g < %.8g)" (9 - i) l prev)
         (l < prev);
-      let p, st = update_step ~lr:1.0 ~damping:(`Absolute 0.0) st p out in
       equal ~msg:"the update advances the state" int (9 - i) st.Sofo.Optim.step;
       let first = if i = 8 then l else first in
       go p st (i - 1) l (Float.min best l) first)
@@ -878,6 +862,27 @@ let test_compiled_loop_trains () =
   is_true
     ~msg:(Printf.sprintf "loss %.6g → best %.6g" initial best)
     (best < initial *. 0.5)
+
+let test_step_jit_matches_eager_step () =
+  let p = params () in
+  let k = 6 in
+  let st = Sofo.Optim.init ~key () in
+  let p_jit, st_jit, sk_jit =
+    Sofo.Optim.step_jit ~k params_ptree Nx.Ptree.unit loss_c ~lr:0.5 ~aux:() st p
+  in
+  let p_eager, st_eager, sk_eager =
+    Sofo.Optim.step params_ptree ~k ~lr:0.5 st ~loss ~params:p
+  in
+  equal ~msg:"step counter matches" int st_eager.step st_jit.step;
+  check_arr ~eps:1e-6 ~msg:"loss matches" (to_array sk_eager.loss) sk_jit.loss;
+  check_arr ~eps:1e-6 ~msg:"updated w matches" (to_array p_eager.w) p_jit.w;
+  check_arr ~rel:1e-5 ~msg:"updated v matches" (to_array p_eager.v) p_jit.v;
+  let z = ones f64 [| k |] in
+  check_arr
+    ~eps:1e-12
+    ~msg:"sk.apply matches"
+    (to_array (sk_eager.apply z).w)
+    (sk_jit.apply z).w
 
 (* ── the aux input ───────────────────────────────────────────────────────── *)
 
@@ -902,7 +907,8 @@ let test_compiled_aux_reaches_the_loss () =
      program already compiled, and it changes nothing about what is
      differentiated — the step still annihilates C. *)
   let p = params () in
-  let step = Sofo.Optim.sketch_jit ~k Nx.Host.on params_ptree Aux_c.ptree loss_with_aux in
+  let step = Sofo.Optim.sketch_jit ~k params_ptree Aux_c.ptree loss_with_aux in
+  let update_step = Sofo.Optim.update_jit params_ptree in
   let aux = { Aux.shift = create f64 [| o |] [| 1.0; -0.5; 0.25 |] } in
   let out = step ~key ~aux p in
   (* the same numbers as an eager sketch with the aux closed over *)
@@ -918,14 +924,7 @@ let test_compiled_aux_reaches_the_loss () =
   (* and the loss is still exactly quadratic in the parameters, whatever the
      aux held: no damping and unit lr must annihilate C at the new ones *)
   let p', _ =
-    Sofo.Optim.update
-      ~lr:1.0
-      ~damping:(`Absolute 0.0)
-      Nx.Host.on
-      params_ptree
-      (Sofo.Optim.init ~key ())
-      p
-      out
+    update_step ~lr:1.0 ~damping:(`Absolute 0.0) (Sofo.Optim.init ~key ()) p out
   in
   let after = Sofo.sketch params_ptree (fun p -> loss_with_aux p aux) p' (sampler k p) in
   is_true
@@ -1003,14 +1002,13 @@ let tests =
       ; test "jitted sketch matches eager" test_jitted_sketch_matches_eager
       ; test "custom is a compiled input" test_compiled_custom_is_an_input
       ; test "compiled k is capped" test_compiled_k_is_capped
-      ; test
-          "compiled whitening is the inverse sqrt"
-          test_compiled_whitening_is_the_inverse_sqrt
+      ; test "Cholesky whitening matches eigh" test_cholesky_whitening_matches_eigh
       ; test
           "compiled whitening refuses a dependent set"
           test_compiled_whitening_refuses_a_dependent_custom_set
       ; test "compiled custom matches eager" test_compiled_custom_matches_eager
       ; test "a compiled loop trains" test_compiled_loop_trains
+      ; test "step_jit matches eager step" test_step_jit_matches_eager_step
       ; test "aux reaches the loss" test_compiled_aux_reaches_the_loss
       ]
   ]

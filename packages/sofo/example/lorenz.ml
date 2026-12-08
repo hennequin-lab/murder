@@ -131,21 +131,10 @@ let objective params (x0, xf) =
   let pred = Model.forward ~horizon params x0 in
   Sofo.mse ~w:(scalar_like pred Float.(1. / of_int horizon)) ~target:xf pred
 
-(* The sketch compiles for the device the parameters are placed on; the
-   minibatch is placed there too, and the keys are host values that join them
-   on each call. *)
-let sketch_step =
-  Sofo.Optim.sketch_jit
-    ~beam:2
-    ~parallel:8
-    ~k:n_tangents
-    placement
-    Model.ptree
-    data_ptree
-    objective
-
-(* The parameter step, compiled once for the run rather than per iteration. *)
-let update_step = Sofo.Optim.update_jit placement Model.ptree
+(* Build the compiled SOFO step once; it compiles on first call and replays
+   on every iteration. *)
+let step_sofo =
+  Sofo.Optim.step_jit ~beam:2 ~parallel:8 ~k:n_tangents Model.ptree data_ptree objective
 
 (* Two streams from one root: the subspace and the data. *)
 let root = Rng.key 1985
@@ -161,8 +150,7 @@ let rec loop_sofo ~i ~out ~losses (params : _ Model.P.t) (state : Sofo.Optim.sta
        direction the sketch already spent. *)
     let key_data = Rng.fold_in data_key state.step in
     let data = minibatch key_data bs in
-    let sketch = sketch_step ~key:state.key ~aux:data params in
-    let params, state = update_step ~lr ~damping state params sketch in
+    let params, state, sketch = step_sofo ~lr ~damping ~aux:data state params in
     let loss = item [] sketch.loss in
     Stdio.printf "[%05i] loss = %.6f\n%!" i loss;
     (* A save replaces its file, so every tenth loss so far is saved as one

@@ -10,28 +10,22 @@
    Two halves, and the split is forced by the hardware rather than chosen:
 
    - the *sketching* half is differentiable and compiles, so [sketch_jit]
-     wraps the (key, aux, params) → (loss, c, C, G̃, Θ, gram, Q) computation in
-     [Rune.jit]. The whitening transform Q = (ΘᵀΘ)^{-1/2} is computed there, by
-     Newton–Schulz — matmuls of order k and no factorization — so the eager
-     solve that follows receives an already-orthonormal basis;
-   - the *update* half needs the eigendecomposition of the whitened sketched
-     GGN, which is the one thing worth neither compiling nor copying. Raven
-     lowers
-     [Nx.eigh] under [Rune.jit] to Jacobi rotations, while every eager backend
-     carries a blocked routine instead — LAPACK's on the host, and on a GPU
-     Jacobi only up to order 32, bidiagonalization and QR past it (measured in
-     [doc/jit-solve.md]). So the solve runs eagerly at O(k³) — negligible
-     against a model with P ≫ k parameters, which is the algorithm's whole
-     premise — where the sketch ran, and only k-sized numbers cross to the host
-     when that set computes with no kernels. The step on the parameters is
-     compiled again, where they live.
+     wraps the (key, aux, params) → (loss, c, G̃, Θ, gram) computation in
+     [Rune.jit];
+   - the *update* half whitens the drawn basis with Cholesky ([Q = L⁻¹]) and
+     solves the whitened [k×k] GGN by eigendecomposition ([Nx.eigh]). Raven
+     lowers both to loops of scalar/Jacobi work under [Rune.jit], while every
+     eager backend carries LAPACK/blocked routines — orders of magnitude faster
+     at k = 512 — so the k×k solve runs eagerly at O(k³) (on the device when
+     the device set has eager kernels, on the host otherwise), and the
+     parameter shift compiles where the parameters live.
 
    Everything here is a pure function of values. The only state is [state]: the
    key the directions are drawn from, carried as an int32 tensor so it can ride
    a compiled step as an ordinary input leaf, and the iteration counter, which
    stays on the host because it only ever feeds key derivation and schedules.
    An iteration consumes that state and produces its successor, so [step] and
-   [update] return the two together and a loop threads one state rather than
+   [step_jit] return the two together and a loop threads one state rather than
    remembering to derive the next one. *)
 
 open Nx
@@ -290,7 +284,7 @@ let shift
 
 (* ── whitening the sampled basis ─────────────────────────────────────────── *)
 
-(* [gram structure ~k dirs] is Θ Θᵀ: the [k×k] Gram matrix of the tangents,
+(* [gram structure ~k dirs] is ΘᵀΘ: the [k×k] Gram matrix of the tangents,
    accumulated leaf by leaf — each float leaf contributes its own outer product
    rather than a materialized [k×P] matrix. Leaves are promoted to float64
    first, so the matrix does not depend on the model's dtypes, and a leaf that
@@ -314,9 +308,9 @@ let gram (type p d) (structure : (p, d) Nx.Ptree.t) ~k (dirs : p) : d Nx.float64
    singular vectors [u] and values [s], with the largest and smallest of [s].
    A symmetric matrix's singular values are its eigenvalues' magnitudes and its
    singular vectors are its eigenvectors, so [Nx.eigh] gives the factorization
-   [Nx.svd] would, [z = u diag(±s) uᵀ], at about half the cost. Taking
-   magnitudes keeps the SVD's semantics where rounding leaves an eigenvalue of
-   a positive semi-definite matrix slightly negative.
+   [Nx.svd] would, [z = u diag(±s) uᵀ], at about half the cost on host and 10×
+   faster on GPU. Taking magnitudes keeps the SVD's semantics where rounding
+   leaves an eigenvalue of a positive semi-definite matrix slightly negative.
 
    The extrema are 0-d tensors, not host floats: the solve runs where the
    matrix lies, and the only readers of [s_max] and [s_min] are the damping and
@@ -327,111 +321,41 @@ let spectrum (z : 'd Nx.float64_t) =
   let s = abs w in
   u, s, max s, min s
 
-(* The whitening transform Q = Z^{-1/2} of a Gram matrix: the matrix that turns
-   the tangents a sketch was drawn along into an orthonormal basis. Q is the
-   symmetric inverse square root [u s^{-1/2} uᵀ], so [Q G̃ Qᵀ] and the step's
-   [Θ (Q z)] are the same change of basis. [coordinates] makes the same choice
-   for the same reason.
+(* The whitening transform Q = L⁻¹ of a Gram matrix Z = L Lᵀ: Q Z Qᵀ = I, so
+   Θ̃ = Θ Qᵀ has orthonormal columns. Any orthonormalizing factor Q differs from
+   the symmetric inverse square root Z^{-1/2} only by an orthogonal matrix R
+   (Q = R Z^{-1/2}), which cancels in U (S + γI)^{-p} Uᵀ and Qᵀ z_w — so
+   whitening by Cholesky produces the same parameter step to rounding, at a
+   fraction of the cost (1.6 ms on host and 4.4–5.7 ms on GPU at k = 512,
+   versus 22–43 ms for [eigh] and 41 ms for Newton–Schulz under [Rune.jit]).
 
-   A rank-deficient Gram has no inverse square root and no arithmetic will
-   produce one: some drawn lanes span nothing, which is a statement about [k]
-   against the number of parameters, so it raises. *)
-let inverse_sqrt (z : 'd Nx.float64_t) : 'd Nx.float64_t =
+   A rank-deficient Gram has no positive-definite Cholesky factor (pivots hit
+   zero or NaN, or the diagonal collapses relative to its maximum), so it
+   raises rather than returning NaNs. *)
+let cholesky_whiten (z : 'd Nx.float64_t) : 'd Nx.float64_t =
   let k = (shape z).(0) in
-  let u, s, smax, smin = spectrum z in
+  let l = cholesky z in
+  let d = diagonal l in
+  let dmin = min d
+  and dmax = max d in
   Nx.check
     Nx.Ptree.(pair tensor tensor)
-    Infix.(smin > smax *$ 1e-12)
-    (smin, smax)
-    (fun _ (smin, smax) ->
-       let smin = item [] smin
-       and smax = item [] smax in
+    (all Infix.(d >$ 0.0 && d > dmax *$ 1e-6))
+    (dmin, dmax)
+    (fun _ (dmin, dmax) ->
+       let dmin = item [] dmin
+       and dmax = item [] dmax in
        invalid_arg
          (Printf.sprintf
             "Sofo.Optim: the drawn directions cannot be whitened — their Gram matrix is \
-             rank-deficient (s_min/s_max = %.2g), so %d orthonormal directions do not \
-             fit in what they span; whitening needs at least as many parameters that can \
+             rank-deficient (diag ratio = %.2g), so %d orthonormal directions do not fit \
+             in what they span; whitening needs at least as many parameters that can \
              carry a direction as there are lanes."
-            (if smax = 0.0 then 0.0 else smin /. smax)
+            (if Float.is_finite dmin && Float.is_finite dmax && dmax > 0.0
+             then dmin /. dmax
+             else 0.0)
             k));
-  let inv_sqrt = rsqrt s in
-  Infix.(u * reshape [| 1; k |] inv_sqrt *@ transpose u)
-
-(* [inverse_sqrt_ns z] is the same transform by Newton–Schulz, for the path
-   that compiles: [z] is factored by no one, and every step is a matmul of
-   order k, so [sketch_jit] can return Q with the sketch instead of leaving the
-   Gram to the eager solve. The iteration is the classical one for the inverse
-   square root,
-
-     X ← (3 X − X (X z X)) / 2,
-
-   which converges to [z^{-1/2}] quadratically from any [X] with
-   [X z X] in (0, 3). [X₀ = I / sqrt(‖z‖_∞)] puts it in (0, 1]: for a symmetric
-   [z], the greatest absolute row sum bounds the spectral radius from above
-   (Gershgorin), so no step can overshoot.
-
-   The convergence rate is the basis's condition number, not the matrix's size:
-   an eigenvalue [λ] resolves once [X]'s component for it has grown by
-   [sqrt(‖z‖_∞ / λ)], which takes about [log(‖z‖_∞ / λ) / log(3/2)] steps and
-   then a few quadratic ones. Sixteen steps whiten a Gaussian sketch to
-   rounding — its Gram is well conditioned, condition
-   ~((1+√(k/P))/(1−√(k/P)))², a few units at the widths the method uses — and
-   leave a few 1e-4 at the cap, where a square draw is ill-conditioned. The
-   check is the residual [‖Q z Q − I‖_∞], the only conditioning information the
-   iteration has: it is ~1 for a rank-deficient basis (a dependent custom set),
-   and it grows when the small end is unresolved, or when rounding breaks the
-   iteration down at a condition number in the millions. The guard refuses that
-   failure; the residual itself is what bounds the whitening's accuracy.
-
-   The eager entry points keep {!inverse_sqrt}: there a factorization is exact,
-   cheap and free of a step count, and [doc/jit-solve.md] records why a
-   compiled one is not. The two agree to the residual the iteration is held
-   to. *)
-let inverse_sqrt_ns (z : 'd Nx.float64_t) : 'd Nx.float64_t =
-  let k = (shape z).(0) in
-  let at = beside z in
-  let eye = eye_at at float64 k in
-  let lambda = max (sum (abs z) ~axes:[ 1 ]) in
-  Nx.check
-    Nx.Ptree.tensor
-    Infix.(lambda >$ 0.0)
-    lambda
-    (fun _ lambda ->
-       invalid_arg
-         (Printf.sprintf
-            "Sofo.Optim: the drawn directions cannot be whitened — their Gram matrix is \
-             zero (its greatest row sum is %g), so there is no basis to orthonormalize."
-            (item [] lambda)));
-  let steps = 16 in
-  let rec iterate n q =
-    if n = 0
-    then q
-    else (
-      let qzq = Infix.(q *@ (z *@ q)) in
-      iterate (n - 1) Infix.((q *$ 1.5) - (q *@ qzq *$ 0.5)))
-  in
-  let q0 = Infix.(eye * reshape [| 1; 1 |] (rsqrt lambda)) in
-  let q = iterate steps q0 in
-  (* The iteration preserves symmetry in exact arithmetic; rounding does not,
-     and the solve reads [Q] on both sides. *)
-  let q = Infix.((q + transpose q) *$ 0.5) in
-  let residual = max (abs Infix.((q *@ (z *@ q)) - eye)) in
-  Nx.check
-    Nx.Ptree.tensor
-    Infix.(residual <$ 1e-2)
-    residual
-    (fun _ residual ->
-       let residual = item [] residual in
-       invalid_arg
-         (Printf.sprintf
-            "Sofo.Optim: the drawn directions cannot be whitened by the Newton–Schulz \
-             iteration — their Gram matrix is rank-deficient or too ill-conditioned for \
-             %d steps (the residual ‖Q z Q − I‖ is %.2g). A Gaussian sketch needs k well \
-             below the number of float parameters; a custom set must be linearly \
-             independent, and not too nearly so."
-            steps
-            residual));
-  q
+  solve_triangular l (eye_at (beside z) float64 k)
 
 (* ── the update (Alg. 1, lines 10–12) ────────────────────────────────────── *)
 
@@ -441,30 +365,19 @@ let inverse_sqrt_ns (z : 'd Nx.float64_t) : 'd Nx.float64_t =
    positive semi-definite, so Algorithm 1's SVD is its eigendecomposition
    ([spectrum]).
 
-   [gram] whitens before it solves. The sketched GGN is the curvature of the
-   sampled subspace expressed in whatever basis the draw happened to produce,
-   so it says what the loss does only once that basis is orthonormal:
-   G̃ ← Q G̃ Qᵀ and C ← Q C with Q = (ΘᵀΘ)^{-1/2}, and the coordinates come back
-   through Qᵀ so that [apply] of them is the step. The eager entry points own
-   that factorization, because it is wanted once per step either way and it
-   keeps [directions] a draw; the compiled path hands the transform in as [q],
-   which [sketch_jit] computes by Newton–Schulz while the sketch runs.
-   [q], when given, is used as is and [gram] is ignored. *)
+   [gram] whitens before it solves: G̃ ← Q G̃ Qᵀ and C ← Q C with Q = L⁻¹
+   (ΘᵀΘ = L Lᵀ), and the coordinates come back through Qᵀ so that [apply] of
+   them is the step. *)
 let coordinates
       ?(damping : damping = `Relative_from_top 1e-6)
       ?(preconditioner : preconditioner = `Inverse)
       ?gram
-      ?q
       (ggn : 'd Nx.float64_t)
       (c : 'd Nx.float64_t)
   : 'd Nx.float64_t
   =
   let k = (shape c).(0) in
-  let q =
-    match q with
-    | Some _ -> q
-    | None -> Option.map inverse_sqrt gram
-  in
+  let q = Option.map cholesky_whiten gram in
   let ggn =
     match q with
     | None -> ggn
@@ -547,7 +460,7 @@ let coordinates
   in
   let z = reshape [| k |] Infix.(u *@ rhs) in
   (* Back to the sketch's own coordinates, where [apply] contracts them: the
-     step is Θ (Q z). *)
+     step is Θ (Qᵀ z). *)
   match q with
   | None -> z
   | Some q -> Infix.(transpose q *@ z)
@@ -582,34 +495,26 @@ let step
   : p * state * (p, d) Sketch.t
   =
   let at = Sketch.beside_first ~fn:"Sofo.Optim.step" structure params in
-  (* Whole on every device of the set, as [sketch_jit] places it: a leaf on
-     another device than the first reads it there. *)
-  let key = Nx.Rng.place (Nx.Placement.on (Nx.Placement.devices at)) st.key in
+  let key = Nx.Rng.place at st.key in
   let thetas = directions structure ~key ~k ?custom params in
   let sk = Sketch.run structure loss params thetas in
   let params = update_sketch structure ~lr ?damping ?preconditioner sk params in
   params, next st, sk
 
-(* ── the compiled half ─────────────────────────────────── *)
+(* ── the compiled loop ───────────────────────────────────────────────────── *)
 
 type ('p, 'd) step_info =
   { loss : 'd Nx.float64_t
   ; c : 'd Nx.float64_t
   ; ggn : 'd Nx.float64_t
   ; gram : 'd Nx.float64_t
-  ; q : 'd Nx.float64_t
   ; dirs : 'p
   }
-
-(* [place_all s p x] is [x] with each array at [p], a placement of its own set. *)
-let place_all (type s d) (structure : (s, d) Nx.Ptree.t) (p : d Nx.Placement.t) (x : s) =
-  Nx.Ptree.map structure (fun _ a -> place p a) x
 
 let sketch_jit
       ?beam
       ?parallel
       ~k
-      (placement : 'd Nx.Placement.t)
       (p : ('p, 'd) Nx.Ptree.t)
       (a : ('aux, 'd) Nx.Ptree.t)
       loss
@@ -620,7 +525,6 @@ let sketch_jit
       ; c : 'd Nx.float64_t
       ; ggn : 'd Nx.float64_t
       ; gram : 'd Nx.float64_t
-      ; q : 'd Nx.float64_t
       }
     [@@deriving ptree]
   end
@@ -630,7 +534,7 @@ let sketch_jit
     let k = Sketch.k_of p dirs in
     let sk = Sketch.run p (fun params -> loss params aux) params dirs in
     let gram = gram p ~k dirs in
-    Out.{ loss = sk.loss; c = sk.c; ggn = sk.ggn; gram; q = inverse_sqrt_ns gram }, dirs
+    Out.{ loss = sk.loss; c = sk.c; ggn = sk.ggn; gram }, dirs
   in
   let f =
     Rune.jit
@@ -640,23 +544,15 @@ let sketch_jit
       sketch
   in
   fun ~key ~aux ?custom params ->
-    let key = Nx.Rng.place (Nx.Placement.uncut placement) key in
-    let custom = Option.map (place_all p placement) custom in
-    let aux = place_all a placement aux in
-    let params = place_all p placement params in
+    let at = Sketch.beside_first ~fn:"Sofo.Optim.sketch_jit" p params in
+    let key = Nx.Rng.place at key in
     let out, dirs = f key aux custom params in
-    { loss = out.loss; c = out.c; ggn = out.ggn; gram = out.gram; q = out.q; dirs }
+    { loss = out.loss; c = out.c; ggn = out.ggn; gram = out.gram; dirs }
 
 (* [params - lr * Θ z], compiled, so it runs where the parameters and the
    directions live. [z] and [lr] are inputs of the program, not constants of
    it, so a new coordinate vector and a new learning rate cost a replay rather
-   than a retrace.
-
-   [Rune.jit] keeps its program per closure, not per program text: each call
-   builds a fresh [Jit.create] and that is what holds the compiled program. A
-   shift built inside [update] would therefore recompile — and, under [beam],
-   re-run its kernel search — on every training iteration. Build it once per
-   structure, outside the loop: [update_jit] does. *)
+   than a retrace. *)
 let shift_jit (type p d) ?beam ?parallel (p : (p, d) Nx.Ptree.t)
   : p -> p -> d Nx.float64_t -> d Nx.float64_t -> p
   =
@@ -667,46 +563,15 @@ let shift_jit (type p d) ?beam ?parallel (p : (p, d) Nx.Ptree.t)
     (fun params dirs (z : d Nx.float64_t) lr ->
        shift p ~lr params (apply p ~k:(shape z).(0) dirs z))
 
-(* [update_jit ?beam ?parallel placement p] is {!update} with the compiled
-   shift hoisted out of the call. Build it once and every iteration replays
-   the program: [Rune.jit] caches per closure, so a per-call build would
-   compile the step again each time.
-
-   The step, and the state that produced it, advance together: the caller
-   threads one state through the loop, so the key the sketch consumed and the
-   key the next sketch is drawn from cannot drift apart.
-
-   The solve runs where the sketch ran when that set computes eagerly
-   ({!Nx.Devices.has_kernels}) — the eager SVD of the backend, never the
-   Jacobi program [Rune.jit] would build — and on the host when it does not,
-   since a set minted without kernels computes only under the compiler. Either
-   way [k] coordinates come back to [placement] for the compiled shift: a
-   view where they were solved, a copy of [k] numbers where they were not. *)
-let update_jit
-      (type p d)
-      ?beam
-      ?parallel
-      (placement : d Nx.Placement.t)
-      (p : (p, d) Nx.Ptree.t)
-  =
+let update_jit (type p d) ?beam ?parallel (p : (p, d) Nx.Ptree.t) =
   let shift = shift_jit ?beam ?parallel p in
-  let eager = Nx.Devices.has_kernels (Nx.Placement.devices placement) in
-  let solve
-        (type e)
-        ?damping
-        ?preconditioner
-        ~(at : e Nx.Placement.t)
-        (o : (p, d) step_info)
-    =
-    let z =
-      coordinates
-        ?damping
-        ?preconditioner
-        ~q:(place at o.q)
-        (place at o.ggn)
-        (place at o.c)
-    in
-    place placement z
+  let solve_host ?damping ?preconditioner (o : (p, d) step_info) =
+    coordinates
+      ?damping
+      ?preconditioner
+      ~gram:(place Nx.Host.on o.gram)
+      (place Nx.Host.on o.ggn)
+      (place Nx.Host.on o.c)
   in
   fun ?(lr = 1.0)
     ?damping
@@ -714,18 +579,38 @@ let update_jit
     (st : state)
     (params : p)
     (o : (p, d) step_info) ->
+    let at = Sketch.beside_first ~fn:"Sofo.Optim.update_jit" p params in
     let z =
-      if eager
-      then solve ?damping ?preconditioner ~at:placement o
-      else solve ?damping ?preconditioner ~at:Nx.Host.on o
+      if Nx.Devices.has_kernels (Nx.Placement.devices at)
+      then coordinates ?damping ?preconditioner ~gram:o.gram o.ggn o.c
+      else place at (solve_host ?damping ?preconditioner o)
     in
-    ( shift
-        (place_all p placement params)
-        (place_all p placement o.dirs)
-        z
-        (scalar_at placement float64 lr)
-    , next st )
+    shift params o.dirs z (scalar_at at float64 lr), next st
 
-let update ?beam ?parallel ?lr ?damping ?preconditioner placement p st params o =
-  let step = update_jit ?beam ?parallel placement p in
-  step ?lr ?damping ?preconditioner st params o
+let step_jit ?beam ?parallel ~k p a loss =
+  let sketch_step = sketch_jit ?beam ?parallel ~k p a loss in
+  let update_step = update_jit ?beam ?parallel p in
+  fun ?(lr = 1.0) ?damping ?preconditioner ?custom ~aux (st : state) params ->
+    let out = sketch_step ~key:st.key ~aux ?custom params in
+    let params', st' = update_step ~lr ?damping ?preconditioner st params out in
+    let k = (shape out.c).(0) in
+    let sk : (_, _) Sketch.t =
+      { k
+      ; loss = out.loss
+      ; c = out.c
+      ; ggn = out.ggn
+      ; dirs = out.dirs
+      ; apply =
+          (fun z ->
+            if Nx.shape z <> [| k |]
+            then
+              invalid_arg
+                (Format.asprintf
+                   "Sofo.sketch: apply takes a k-vector (shape [%d]), got shape %a"
+                   k
+                   pp_shape
+                   (Nx.shape z));
+            apply p ~k out.dirs z)
+      }
+    in
+    params', st', sk

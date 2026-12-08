@@ -273,7 +273,6 @@ module Bench (D : Nx.Devices) = struct
          let sketch_step =
            Sofo.Optim.sketch_jit
              ~k
-             D.on
              (Rnn.ptree ())
              aux_ptree
              (batched_loss ~spec ~horizon ~lanes)
